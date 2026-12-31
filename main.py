@@ -29,9 +29,11 @@ def main() -> int:
                     help="跳过当日已有快照的词（熔断冷却后循环续跑用）")
     ap.add_argument("--force", action="store_true",
                     help="越过熔断冷却锁强行采集（账号刚被风控盯上，慎用）")
+    ap.add_argument("--date", metavar="YYYY-MM-DD", default=None,
+                    help="指定采集日期（跨零点补采前一天剩余词用，配合 --resume）")
     args = ap.parse_args()
 
-    run_date = datetime.date.today().isoformat()
+    run_date = args.date or datetime.date.today().isoformat()
     mock_dir = config.RUNTIME_DIR / "mock"
     db_path = mock_dir / "mock.db" if args.mock else config.DB_PATH
 

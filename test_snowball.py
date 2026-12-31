@@ -7,6 +7,7 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -17,6 +18,11 @@ import snowball
 from fetcher import BaseFetcher
 from parser import ItemRecord
 
+# Windows 中文控制台默认 GBK：print √/✅ 等符号会 UnicodeEncodeError 直接崩（GBK 无此字形）。
+# 保留控制台编码（中文可读），不可编码的符号降级替换，不再崩。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+
 TMP = Path(tempfile.mkdtemp(prefix="snowball_test_"))
 DB_PATH = TMP / "test.db"
 PUBLISH_LOG = TMP / "publish_log.jsonl"
@@ -26,6 +32,8 @@ SEEDS = ["PPT模板", "剪辑教程"]
 
 class FakeFetcher(BaseFetcher):
     """search/get_want 滚雪球用不到；suggest 给已知联想词。"""
+    rate_limited = False   # 离线回归不空等联想词间的限流延时
+
     def search(self, keyword, page):
         raise NotImplementedError
 
@@ -148,14 +156,14 @@ def main() -> int:
     states = {r["keyword"]: (r["state"], r["source"]) for r in db.get_all_words(conn)}
     assert states[good][0] == "active" and states[bad][0] == "retired"
     assert states["PPT模板"] == ("active", "seed")                 # 种子词永不被动机器
-    print(f"trial 评估: {good} -> active ✓, {bad} -> retired ✓")
+    print(f"trial 评估: {good} -> active √, {bad} -> retired √")
 
     # ---------- Day 5-9：active 连续 5 天供需比 <1 -> 末位淘汰 ----------
     for day in ("2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09"):
         crawl_and_run(conn, FakeFetcher(), day, {good: stat_day(good, 55, 0)})
     states = {r["keyword"]: r["state"] for r in db.get_all_words(conn)}
     assert states[good] == "retired", states[good]
-    print(f"active 连续弱势淘汰: {good} -> retired ✓")
+    print(f"active 连续弱势淘汰: {good} -> retired √")
 
     # ---------- 池满末位淘汰 ----------
     cap_backup = config.ACTIVE_POOL_CAP
@@ -176,7 +184,7 @@ def main() -> int:
         assert states["小红书运营"] == "retired", states            # 最弱者被挤出
         notes = {r["keyword"]: r["note"] for r in db.get_all_words(conn)}
         assert "让位" in (notes["小红书运营"] or ""), notes
-        print(f"池满让位 ✓（雪球 active={n_active} <= cap=1）")
+        print(f"池满让位 √（雪球 active={n_active} <= cap=1）")
     finally:
         config.ACTIVE_POOL_CAP = cap_backup
 
@@ -206,14 +214,14 @@ def main() -> int:
             assert all("|" not in g and "10" not in g for g in grams2), grams2
             grams3 = set(snowball._title_grams("不是外面那种烂大街的资料"))
             assert "不是外面" not in grams3 and "不是" not in grams3, grams3  # 话术碎片（词性收尾过滤）
-            print("jieba 词级挖掘 ✓")
+            print("jieba 词级挖掘 √")
         else:
             print("jieba 未安装，跳过词级路径（回落字符窗）")
     finally:
         config.SNOWBALL_USE_JIEBA = jieba_backup
         config.SNOWBALL_ADMIT_NEW = admit_backup
 
-    print("\n全部断言通过 ✅")
+    print("\n全部断言通过 √")
     shutil.rmtree(TMP, ignore_errors=True)
     return 0
 

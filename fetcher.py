@@ -15,6 +15,12 @@ from pathlib import Path
 
 import requests
 
+try:
+    from curl_cffi import requests as cf_requests
+    _HAVE_CF = True        # TLS/JA3 指纹模拟（chrome131），2026-12-23 风控对抗补丁
+except ImportError:
+    _HAVE_CF = False
+
 import config
 import goofish_sign
 import parser as parser_mod
@@ -36,6 +42,10 @@ class FetchResult:
 
 
 class BaseFetcher(abc.ABC):
+    # 请求间限流开关：真实抓取必须限流（风控红线），离线 Mock 置 False 免空等
+    # （crawler/snowball 的所有 sleep 都先看这个标志）
+    rate_limited: bool = True
+
     @abc.abstractmethod
     def search(self, keyword: str, page: int) -> FetchResult: ...
 
@@ -50,7 +60,10 @@ class BaseFetcher(abc.ABC):
 
 class HttpFetcher(BaseFetcher):
     def __init__(self, cookie_path: Path):
-        self.session = requests.Session()
+        if _HAVE_CF:
+            self.session = cf_requests.Session(impersonate=config.IMPERSONATE)
+        else:
+            self.session = requests.Session()
         self.session.headers.update(config.HTTP_HEADERS)
         if cookie_path.exists():
             raw = cookie_path.read_text(encoding="utf-8").strip()
@@ -193,7 +206,7 @@ class HttpFetcher(BaseFetcher):
                                          headers=config.HTTP_HEADERS,
                                          timeout=config.REQUEST_TIMEOUT)
                 return resp, None
-            except requests.RequestException:
+            except Exception:   # requests.RequestException 与 curl_cffi.RequestsError 一起兜住
                 if i >= config.NETWORK_RETRY:
                     return None, "NETWORK"
                 time.sleep(config.NETWORK_RETRY_WAIT)
@@ -201,20 +214,33 @@ class HttpFetcher(BaseFetcher):
 
     def _token(self) -> str:
         """从 session cookie 里取 _m_h5_tk 下划线前段（匿名首跑为空串，属正常）"""
-        for c in self.session.cookies:
-            if c.name == "_m_h5_tk":
-                return c.value.split("_")[0]
-        return ""
+        try:
+            tk = self.session.cookies.get("_m_h5_tk") or ""
+        except Exception:
+            tk = ""
+        if not tk:
+            for c in self.session.cookies:
+                if getattr(c, "name", "") == "_m_h5_tk":
+                    tk = c.value
+                    break
+        return tk.split("_")[0]
 
     def save_cookies(self, cookie_path: Path) -> None:
         """把 session 里最新的 cookies 写回文件（匿名时是 _m_h5_tk 系列，同样值得续用）"""
         cookie_path.parent.mkdir(parents=True, exist_ok=True)
-        raw = "; ".join(f"{c.name}={c.value}" for c in self.session.cookies)
-        cookie_path.write_text(raw, encoding="utf-8")
+        parts = []
+        for c in self.session.cookies:
+            if hasattr(c, "name"):                      # requests.Cookie
+                parts.append(f"{c.name}={c.value}")
+            else:                                       # curl_cffi 迭代产出 cookie 名
+                parts.append(f"{c}={self.session.cookies.get(c)}")
+        cookie_path.write_text("; ".join(parts), encoding="utf-8")
 
 
 class MockFetcher(BaseFetcher):
     """离线回归：读 sample_search.json 走解析全链路，不出网。page>=2 返回 EMPTY。"""
+    rate_limited = False   # 离线回归不空等限流延时（否则 45 词要空等十几分钟）
+
     def __init__(self, sample_path: Path):
         self._body = json.loads(sample_path.read_text(encoding="utf-8"))
 

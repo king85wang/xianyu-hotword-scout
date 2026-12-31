@@ -25,6 +25,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="闲鱼选品采集器")
     ap.add_argument("--mock", action="store_true", help="离线回归模式")
     ap.add_argument("--score-only", action="store_true", help="跳过采集只算分")
+    ap.add_argument("--resume", action="store_true",
+                    help="跳过当日已有快照的词（熔断冷却后循环续跑用）")
     args = ap.parse_args()
 
     run_date = datetime.date.today().isoformat()
@@ -41,6 +43,14 @@ def main() -> int:
         words = db.load_keywords_from_file(config.KEYWORDS_FILE)
         db.sync_keywords(conn, words)
         keywords = db.get_crawl_words(conn)
+        if args.resume:
+            done = {r["keyword_id"] for r in conn.execute(
+                "SELECT DISTINCT keyword_id FROM item_snapshots WHERE crawl_date=?",
+                (run_date,))}
+            keywords = {w: kid for w, kid in keywords.items() if kid not in done}
+            print(f"[续跑] 剩 {len(keywords)} 词待爬（其余当日已有快照）")
+            if not keywords:
+                print("[续跑] 全部词当日已采集，跳过采集直接输出")
 
         run_id = db.start_run(conn, run_date)
         fetcher = MockFetcher(config.SAMPLE_PATH) if args.mock else HttpFetcher(config.COOKIE_PATH)

@@ -24,14 +24,25 @@ def crawl_all(conn, fetcher: BaseFetcher, keywords: dict[str, int], run_date: st
     """跑完全部关键词。返回汇总；命中滑块立即熔断返回（已采数据主流程照常聚合）。"""
     s = CrawlSummary(keywords_total=len(keywords))
     for word, kw_id in keywords.items():
-        n = _crawl_keyword(conn, fetcher, word, kw_id, run_date, s)
+        try:
+            n = _crawl_keyword(conn, fetcher, word, kw_id, run_date, s)
+        except CaptchaError as e:              # 滑块熔断：不重试不硬闯，保住已采数据当日到此为止
+            s.captcha = True                   # （main 据此记 captcha 状态/退出码 2/落告警文件）
+            s.errors.append(str(e))
+            break
         if n is None:
             s.keywords_failed += 1
         else:
             s.keywords_ok += 1
             s.items_saved += n
-        time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))   # 词间限流
+        _nap(fetcher)                          # 词间限流
     return s
+
+
+def _nap(fetcher: BaseFetcher) -> None:
+    """词/页/详情间限流延时（风控红线：日级低频）；离线 Mock 不空等。"""
+    if fetcher.rate_limited:
+        time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))
 
 
 def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
@@ -55,15 +66,17 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
                 seen.add(it.item_id)
                 records.append(it)
         if page < config.MAX_PAGES_PER_KEYWORD:
-            time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))   # 页间限流
+            _nap(fetcher)                        # 页间限流
 
-    # 抽样调详情接口补想要数（2026 搜索列表已不带 want，见 config.DETAIL_SAMPLE_SIZE）
+    # 抽样调详情接口补想要数（2026 搜索列表已不带 want，见 config.DETAIL_SAMPLE_SIZE）。
+    # 赋值不设防：成功=真实值，失败=None——搜索列表残留的 wantNum 恒 0 是假值，
+    # 绝不能留在均值里（混入会把 want_total 系统性压低约 N_sample/N_total 倍）。
     for i, rec in enumerate(records[:config.DETAIL_SAMPLE_SIZE]):
-        want = fetcher.get_want(rec.item_id)     # CaptchaError 自然上抛触发熔断
-        if want is not None:
-            rec.want_count = want
+        rec.want_count = fetcher.get_want(rec.item_id)   # CaptchaError 自然上抛触发熔断
         if i + 1 < min(len(records), config.DETAIL_SAMPLE_SIZE):
-            time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))   # 详情间限流
+            _nap(fetcher)                                # 详情间限流
+    for rec in records[config.DETAIL_SAMPLE_SIZE:]:      # 详情未覆盖的记录同样置 None：
+        rec.want_count = None                            # want_total 只由真实采样均值 x 在售数构成
 
     if not records and s.errors and s.errors[-1].startswith(f"{word}:"):
         return None                                 # 一页都没成

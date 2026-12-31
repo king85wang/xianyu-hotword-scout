@@ -39,13 +39,26 @@ SEARCH_DATA_TEMPLATE = {
 }
 
 # 请求头刻意精简：多余的 Sec-Fetch 头会触发风控超时（52pojie 有案例）
+# 2026-12-23 从浏览器 DevTools 抓的成功请求头一比一（headers_dump.txt:229-270）。
+# UA/sec-ch-ua 必须同版本族（159），与 curl_cffi 的 chrome131 TLS 指纹同属现代 Chrome 家族。
 HTTP_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"),
-    "Referer": "https://www.goofish.com/",
-    "Origin": "https://www.goofish.com",
+                   "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
+    "Accept": "application/json",
+    "Accept-Language": "zh-CN,zh;q=0.9",
     "Content-Type": "application/x-www-form-urlencoded",
+    "Origin": "https://www.goofish.com",
+    "Referer": "https://www.goofish.com/",
+    "Sec-Ch-Ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+    "Priority": "u=1, i",
 }
+# curl_cffi（pip install curl_cffi）TLS/JA3 指纹模拟目标；未装库则回退原生 requests
+IMPERSONATE = "chrome131"
 
 # ---------- 详情采集（想要数） ----------
 # 2026-10 实测：搜索列表响应已不带想要数（wantNum 恒 0），需逐个商品调详情接口。
@@ -57,8 +70,8 @@ DETAIL_DATA_TEMPLATE = {"itemId": "", "needFlash": False}
 
 # ---------- 采集节奏（风控红线：日级低频，不加速） ----------
 MAX_PAGES_PER_KEYWORD = 2    # 每词抓几页（每页 30 条）
-SLEEP_MIN = 2.0              # 相邻请求随机延时下限（秒）
-SLEEP_MAX = 5.0              # 上限
+SLEEP_MIN = 4.0              # 相邻请求随机延时下限（秒）——15:43 从 2.0 上调：速率型限流下换更长单轮窗口
+SLEEP_MAX = 8.0              # 上限
 REQUEST_TIMEOUT = 30         # 单请求超时（秒）
 NETWORK_RETRY = 2            # 网络错误重试次数
 NETWORK_RETRY_WAIT = 5       # 网络重试间隔（秒）
@@ -80,7 +93,7 @@ ZERO_RESULT_ALERT_DAYS = 3          # 连续 N 天 0 在售 → 报告提醒人�
 # 出词：hot_keywords.txt 只出 active 池复合分 Top-M（原来全量透传）。
 SNOWBALL_ENABLED = True             # 总开关：False = 老行为（只爬种子词，全量出榜）
 MAX_NEW_WORDS_PER_DAY = 5           # 每日新进 trial 词数上限（词数=请求量，RGV587 教训）
-SNOWBALL_ADMIT_NEW = False          # 2026-10-26 用户关闭新词挖掘：闲鱼在售上限 ~50，先消化存量+调研批。
+SNOWBALL_ADMIT_NEW = True           # 2026-11-19 重新开启新词挖掘（2026-10-26 曾因在售上限 ~50 关闭消化存量）。
                                      # 只停"新候选进 trial"；trial 判定/active 末位淘汰/修饰词表照常。
                                      # 想再开挖掘改 True 即可。
 ACTIVE_POOL_CAP = 40                # 雪球 active 词池上限（种子锚点词不计入、不可被淘汰）

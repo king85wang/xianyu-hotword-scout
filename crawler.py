@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import config
 import db
-from fetcher import BaseFetcher, CaptchaError
+from fetcher import BaseFetcher, CaptchaError, SessionExpiredError
 from guard import BudgetExceeded
 
 
@@ -18,6 +18,7 @@ class CrawlSummary:
     items_saved: int = 0
     errors: list = field(default_factory=list)   # 每条 "关键词: 错误"
     captcha: bool = False                        # True = 触发滑块/连续失败熔断
+    session_expired: bool = False                # True = 登录失效停轮（等刷新 cookie，不进冷却）
     budget_exhausted: bool = False               # True = 请求预算达顶优雅收工（非错误）
     detail_cache_hits: int = 0                   # 详情缓存命中（零请求）
     detail_cache_misses: int = 0                 # 详情实拉次数
@@ -39,6 +40,10 @@ def crawl_all(conn, fetcher: BaseFetcher, keywords: dict[str, int], run_date: st
         except BudgetExceeded as e:            # 预算达顶：优雅收工，未采词报告标注未采
             s.budget_exhausted = True
             s.errors.append(f"[预算收工] {e}")
+            break
+        except SessionExpiredError as e:       # 登录失效：停整轮零重试，不进风控冷却
+            s.session_expired = True
+            s.errors.append(f"[登录失效] {e}；cookie 已过期，需 Kun 刷新后重跑")
             break
         if n is None:
             s.keywords_failed += 1
@@ -84,8 +89,8 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
     try:
         return _crawl_keyword_inner(conn, fetcher, word, kw_id, run_date, s,
                                     seen, records)
-    except BudgetExceeded:
-        # 预算在词中途达顶：保住已采记录（未采样 want 置 None 防假值）再上抛收工
+    except (BudgetExceeded, SessionExpiredError):
+        # 预算达顶/登录失效在词中途：保住已采记录（未采样 want 置 None 防假值）再上抛
         for rec in records:
             if rec.want_count == 0:
                 rec.want_count = None

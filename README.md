@@ -151,6 +151,22 @@ Linux 用 crontab 等价替换即可（脚本本身无 Windows 依赖，bat 只�
 - **详情跨天缓存**：近 `DETAIL_CACHE_DAYS`（默认 3）天拉过详情的商品
   跳过详情请求用缓存 want（报告标注命中率）；老快照自动回填缓存。
   增量指标口径不变，缓存值即最近一次实测想要数。
+- **错误四分法**（2027-01-01 风控第5条）：每个 mtop 响应按 `ret` 字段
+  （不只看 HTTP 状态）分类，搜索/详情/联想同规——**风控**
+  （`FAIL_SYS_USER_VALIDATE`/`RGV587`/`punish`/`captcha`/`x5secdata`/
+  被挤爆/账号存在风险）停整轮进 24h 冷却递增、零重试；**登录失效**
+  （`SESSION_EXPIRED`/`NOT_LOGIN`/`ILLEGAL_ACCESS` 保守归类/请先登录等）
+  停整轮、告警提示刷新 cookie、零重试、**不进风控冷却递增**（exit 1，
+  run_status=`session_expired`）；**token 过期**（`TOKEN_EXOIRED/EMPTY`）
+  是唯一允许重签重试 1 次的；**业务失败**（其他 ret 非 SUCCESS）计连败
+  阈值（搜索 ≥5/详情 ≥10 提前熔断）。报告/告警文件区分风控与登录失效。
+- **指纹一致性**（2027-01-01 风控第7条）：UA/sec-ch-ua/TLS 指纹全链路
+  同版本。旧组合 UA=Chrome159 而 curl_cffi 指纹=chrome131 版本错位；
+  已装 curl_cffi 0.17.1 的 BrowserType 枚举最高只到 `chrome154`
+  （亦为其 DEFAULT_CHROME），故全链路对齐 **Chrome 154**
+  （`config.FINGERPRINT_CHROME_VERSION` 单点管理，一致性优先于版本号新）。
+  无随机 device 标识。**验证点**：冷却到期后的 1 请求探针即验新指纹，
+  成功才进恢复阶梯；探针命中风控则冷却自动递增，不要 `--force`。
 - 熔断（exit 2）后**不自动重试**：`resume_loop.sh` 已退役，续跑须人工确认
   cookie/账号状态后手动 `main.py --resume`。
 - **连续失败熔断**：详情连续失败 ≥10 或搜索连续失败 ≥5 词提前熔断，
@@ -164,6 +180,7 @@ Linux 用 crontab 等价替换即可（脚本本身无 Windows 依赖，bat 只�
 
 - **`RGV587_ERROR` / `FAIL_SYS_USER_VALIDATE`**：匿名必死，检查 `runtime\cookies.txt` 是否填了登录态；cookies 失效（隔几天会过期）重新复制一次即可，程序会自动续期 `_m_h5_tk`
 - **`TOKEN_FAILED`**：cookie 串里缺 `_m_h5_tk`，说明复制的不是完整请求头
+- **登录失效 / `session_expired`（exit 1）**：cookie 过期，程序已停轮零重试且不进风控冷却；刷新 `runtime\cookies.txt` 后重跑即可（探针待验状态保留）
 - **想要数全 0**：老项目行为（读搜索列表的 wantNum）；本仓库已改走详情接口
 - **某词连续 3 天 0 在售**：日报会标注——要么词太冷，要么被静默风控，人工开浏览器验证
 

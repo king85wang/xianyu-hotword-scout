@@ -264,7 +264,11 @@ def suggest_candidates(conn, fetcher: BaseFetcher, run_date: str
     for i, r in enumerate(top_words):
         try:
             words = fetcher.suggest(r["keyword"])
-        except Exception as e:                      # 联想挂了不该毁整个滚雪球
+        except Exception as e:
+            # 风控/登录失效绝不吞：上抛停轮（四分法纪律）；业务/预算失败才降级
+            from fetcher import CaptchaError, SessionExpiredError
+            if isinstance(e, (CaptchaError, SessionExpiredError)):
+                raise
             return out, f"{type(e).__name__}: {e}"
         out.extend(Candidate(word=w, source="suggest", score=1.0, tier=3)
                    for w in (norm_word(x) for x in words) if w)

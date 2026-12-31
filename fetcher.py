@@ -17,7 +17,7 @@ import requests
 
 try:
     from curl_cffi import requests as cf_requests
-    _HAVE_CF = True        # TLS/JA3 指纹模拟（chrome131），2026-12-23 风控对抗补丁
+    _HAVE_CF = True        # TLS/JA3 指纹模拟（版本见 config.FINGERPRINT_CHROME_VERSION）
 except ImportError:
     _HAVE_CF = False
 
@@ -26,12 +26,56 @@ import goofish_sign
 from guard import BudgetExceeded, RequestGate  # noqa: F401  (BudgetExceeded 供上层捕获)
 import parser as parser_mod
 
-# 官方错误码里 EXPIRED 拼成了 EXOIRED，两种都匹配
-_TOKEN_ERRORS = ("FAIL_SYS_TOKEN_EXOIRED", "FAIL_SYS_TOKEN_EMPTY")
+# ---------- 错误四分法（2027-01-01 风控第5条，源：Ydisks 四分法+六项目信号表） ----------
+# 每个 mtop 响应按 ret 字段（不只看 HTTP 状态）统一分类，搜索/详情/联想同规：
+#   captcha  风控：停整轮、进 24h 冷却递增、零重试
+#   session  登录失效：停整轮、提示 Kun 刷新 cookie、零重试、不进风控冷却递增
+#   token    _m_h5_tk 过期：唯一允许重签重试 1 次（Set-Cookie 新值）
+#   business 其他 ret 非 SUCCESS：计连败阈值（搜索>=5/详情>=10 提前熔断）
+# 分类顺序 风控 > token > session > success > business：punish 类信号即使
+# 伴随登录字样也按风控处理（先保账号）；token 信号明确且可自愈，优先于 session。
+# 官方错误码里 EXPIRED 拼成了 EXOIRED，两种都匹配。
+_TOKEN_ERRORS = ("FAIL_SYS_TOKEN_EXOIRED", "FAIL_SYS_TOKEN_EXPIRED",
+                 "FAIL_SYS_TOKEN_EMPTY")
+_CAPTCHA_SIGNALS = ("FAIL_SYS_USER_VALIDATE", "RGV587", "PUNISH", "CAPTCHA",
+                    "X5SECDATA", "DENY_H5", "被挤爆", "账号存在风险",
+                    "请完成验证", "滑块验证")
+# Session 信号：拿不准的（ILLEGAL_ACCESS/NOT_LOGIN 类）保守归 session——
+# 停轮等人工刷新 cookie 的代价远小于拿死 cookie 烧预算+加重标记。
+_SESSION_SIGNALS = ("FAIL_SYS_SESSION_EXPIRED", "SESSION_EXPIRED",
+                    "FAIL_SYS_LOGIN_EXPIRED", "LOGIN_EXPIRED",
+                    "FAIL_SYS_USER_NOT_LOGIN", "NOT_LOGIN",
+                    "FAIL_SYS_ILLEGAL_ACCESS", "ILLEGAL_ACCESS",
+                    "请先登录", "登录已过期", "登录过期", "未登录",
+                    "登录状态已失效", "会话已过期")
+
+
+def classify_response(ret: str, raw: str = "", status_code: int | None = None) -> str:
+    """mtop 响应四分法 -> captcha/session/token/business/success。
+
+    ret 为 body["ret"] 拼接串；raw 为响应原文（非 JSON 的风控/登录页靠它识别）；
+    status_code 仅作辅助（401 且无明确 ret -> session），不单独定风控。"""
+    hay = f"{ret}\n{raw}".upper()
+    if any(sig.upper() in hay for sig in _CAPTCHA_SIGNALS):
+        return "captcha"
+    if any(sig in ret for sig in _TOKEN_ERRORS):
+        return "token"
+    if any(sig.upper() in hay for sig in _SESSION_SIGNALS):
+        return "session"
+    if ret.startswith("SUCCESS"):
+        return "success"
+    if status_code == 401:
+        return "session"
+    return "business"
 
 
 class CaptchaError(Exception):
     """命中滑块/风控。抓取器抛出，主流程据此熔断当日采集（不重试不硬闯）。"""
+
+
+class SessionExpiredError(Exception):
+    """登录失效（cookie 过期）。停整轮等 Kun 刷新 cookie；零重试，
+    不进风控冷却递增（与 CaptchaError 分开记状态/告警）。"""
 
 
 @dataclass
@@ -39,6 +83,7 @@ class FetchResult:
     ok: bool                          # True = 请求成功（EMPTY 也算成功，只是没结果）
     items: list = field(default_factory=list)   # ItemRecord 列表
     error: str | None = None          # EMPTY / NETWORK / TOKEN_FAILED / PARSE / API_xxx
+    category: str | None = None       # 四分法：captcha/session/token/business/success
     raw: str | None = None            # 最近一次响应原文（成功时保留全文供 sample 落盘）
 
 
@@ -102,28 +147,33 @@ class HttpFetcher(BaseFetcher):
             try:
                 body = resp.json()
             except ValueError:
-                return FetchResult(False, error="PARSE", raw=raw[:2000])
+                cat = classify_response("", raw, getattr(resp, "status_code", None))
+                if cat == "captcha":
+                    raise CaptchaError(f"{keyword} 第{page}页 命中风控（非JSON响应）")
+                if cat == "session":
+                    raise SessionExpiredError(f"{keyword} 第{page}页 登录失效（非JSON响应）")
+                return FetchResult(False, error="PARSE", raw=raw[:2000], category="business")
             ret = ";".join(body.get("ret") or [])
-
-            if any(e in ret for e in _TOKEN_ERRORS):
+            cat = classify_response(ret, raw, getattr(resp, "status_code", None))
+            if cat == "token":
                 if attempt + 1 < token_attempts:
                     continue   # session 已收下 Set-Cookie 新 _m_h5_tk；重试过闸门节流
-                return FetchResult(False, error="TOKEN_FAILED", raw=raw[:2000])
-
-            if ("FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in raw.lower()
-                    or "deny_h5" in raw.lower()):
-                raise CaptchaError(f"{keyword} 第{page}页 命中风控: {ret or 'rgv587/deny_h5'}")
-
-            if not ret.startswith("SUCCESS"):
-                return FetchResult(False, error=f"API_{ret[:50]}", raw=raw[:2000])
+                return FetchResult(False, error="TOKEN_FAILED", raw=raw[:2000], category="token")
+            if cat == "captcha":
+                raise CaptchaError(f"{keyword} 第{page}页 命中风控: {ret[:80]}")
+            if cat == "session":
+                raise SessionExpiredError(f"{keyword} 第{page}页 登录失效: {ret[:80]}")
+            if cat == "business":
+                return FetchResult(False, error=f"API_{ret[:50]}", raw=raw[:2000],
+                                   category="business")
 
             parsed = parser_mod.parse_search_response(body)
             if parsed.total > 0 and len(parsed.items) * 2 < parsed.total:
                 # 超半数条目解析不出 → 疑似响应结构变更，别把残缺数据当真
-                return FetchResult(False, error="PARSE", raw=raw[:2000])
+                return FetchResult(False, error="PARSE", raw=raw[:2000], category="business")
             if not parsed.items:
-                return FetchResult(True, items=[], error="EMPTY", raw=raw)
-            return FetchResult(True, items=parsed.items, raw=raw)
+                return FetchResult(True, items=[], error="EMPTY", raw=raw, category="success")
+            return FetchResult(True, items=parsed.items, raw=raw, category="success")
 
         return FetchResult(False, error="TOKEN_FAILED")
 
@@ -143,20 +193,28 @@ class HttpFetcher(BaseFetcher):
                                            "a21ybx.item.detail.0.0", kind="detail")
             if err == "NETWORK":
                 return None
+            raw = resp.text
             try:
                 body = resp.json()
             except ValueError:
+                cat = classify_response("", raw, getattr(resp, "status_code", None))
+                if cat == "captcha":
+                    raise CaptchaError(f"详情 {item_id} 命中风控（非JSON响应）")
+                if cat == "session":
+                    raise SessionExpiredError(f"详情 {item_id} 登录失效（非JSON响应）")
                 return None
             ret = ";".join(body.get("ret") or [])
-            if any(e in ret for e in _TOKEN_ERRORS):
+            cat = classify_response(ret, raw, getattr(resp, "status_code", None))
+            if cat == "token":
                 if attempt + 1 < token_attempts:
                     continue   # token 重试同样过闸门（计数+节流）
                 return None
-            if "FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in resp.text.lower() \
-                    or "deny_h5" in resp.text.lower():
+            if cat == "captcha":
                 raise CaptchaError(f"详情 {item_id} 命中风控: {ret[:60]}")
-            if not ret.startswith("SUCCESS"):
-                return None
+            if cat == "session":
+                raise SessionExpiredError(f"详情 {item_id} 登录失效: {ret[:60]}")
+            if cat == "business":
+                return None        # 计详情连败阈值（crawler 侧）
             try:
                 return int(body["data"]["itemDO"]["wantCnt"])
             except (KeyError, TypeError, ValueError):
@@ -179,19 +237,27 @@ class HttpFetcher(BaseFetcher):
                                            "a21ybx.search.0.0", kind="suggest")
             if err == "NETWORK":
                 return []
+            raw = resp.text
             try:
                 body = resp.json()
             except ValueError:
+                cat = classify_response("", raw, getattr(resp, "status_code", None))
+                if cat == "captcha":
+                    raise CaptchaError(f"联想 {keyword} 命中风控（非JSON响应）")
+                if cat == "session":
+                    raise SessionExpiredError(f"联想 {keyword} 登录失效（非JSON响应）")
                 return []
             ret = ";".join(body.get("ret") or [])
-            if any(e in ret for e in _TOKEN_ERRORS):
+            cat = classify_response(ret, raw, getattr(resp, "status_code", None))
+            if cat == "token":
                 if attempt + 1 < token_attempts:
                     continue   # token 重试同样过闸门（计数+节流）
                 return []
-            if "FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in resp.text.lower() \
-                    or "deny_h5" in resp.text.lower():
+            if cat == "captcha":
                 raise CaptchaError(f"联想 {keyword} 命中风控: {ret[:60]}")
-            if not ret.startswith("SUCCESS"):
+            if cat == "session":
+                raise SessionExpiredError(f"联想 {keyword} 登录失效: {ret[:60]}")
+            if cat == "business":
                 return []
             try:
                 items = body["data"]["items"]

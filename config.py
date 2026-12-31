@@ -40,17 +40,23 @@ SEARCH_DATA_TEMPLATE = {
 }
 
 # 请求头刻意精简：多余的 Sec-Fetch 头会触发风控超时（52pojie 有案例）
-# 2026-12-23 从浏览器 DevTools 抓的成功请求头一比一（headers_dump.txt:229-270）。
-# UA/sec-ch-ua 必须同版本族（159），与 curl_cffi 的 chrome131 TLS 指纹同属现代 Chrome 家族。
+# 指纹一致性（2027-01-01 风控第7条）：旧组合 UA/sec-ch-ua=Chrome159 而
+# curl_cffi TLS/JA3=chrome131，版本错位是现成机器特征。离线核查已装
+# curl_cffi 0.17.1 的 BrowserType 枚举：Windows Chrome 最高 chrome154
+# （亦为其 DEFAULT_CHROME），无 159 目标。故全链路对齐 154——一致性
+# 优先于版本号新。验证点：冷却到期后的 1 请求探针即验新指纹，探针
+# 成功才进恢复阶梯；若探针命中风控，冷却自动递增，不要 --force 硬闯。
+FINGERPRINT_CHROME_VERSION = 154
 HTTP_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
+                   f"(KHTML, like Gecko) Chrome/{FINGERPRINT_CHROME_VERSION}.0.0.0 Safari/537.36"),
     "Accept": "application/json",
     "Accept-Language": "zh-CN,zh;q=0.9",
     "Content-Type": "application/x-www-form-urlencoded",
     "Origin": "https://www.goofish.com",
     "Referer": "https://www.goofish.com/",
-    "Sec-Ch-Ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+    "Sec-Ch-Ua": (f'"Google Chrome";v="{FINGERPRINT_CHROME_VERSION}", '
+                  f'"Not/A)Brand";v="8", "Chromium";v="{FINGERPRINT_CHROME_VERSION}"'),
     "Sec-Ch-Ua-Mobile": "?0",
     "Sec-Ch-Ua-Platform": '"Windows"',
     "Sec-Fetch-Dest": "empty",
@@ -58,8 +64,9 @@ HTTP_HEADERS = {
     "Sec-Fetch-Site": "same-site",
     "Priority": "u=1, i",
 }
-# curl_cffi（pip install curl_cffi）TLS/JA3 指纹模拟目标；未装库则回退原生 requests
-IMPERSONATE = "chrome131"
+# curl_cffi（pip install curl_cffi）TLS/JA3 指纹模拟目标；未装库则回退原生 requests。
+# 与 UA/sec-ch-ua 同源于 FINGERPRINT_CHROME_VERSION，改版本只改上面一处。
+IMPERSONATE = f"chrome{FINGERPRINT_CHROME_VERSION}"
 
 # ---------- 详情采集（想要数） ----------
 # 2026-10 实测：搜索列表响应已不带想要数（wantNum 恒 0），需逐个商品调详情接口。

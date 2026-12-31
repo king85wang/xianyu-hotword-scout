@@ -25,7 +25,7 @@ import config
 import db
 from crawler import CrawlSummary, _nap, get_want_cached
 from guard import BudgetExceeded
-from fetcher import BaseFetcher, CaptchaError
+from fetcher import BaseFetcher, CaptchaError, SessionExpiredError
 
 
 @dataclass
@@ -188,7 +188,7 @@ def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
                 for w in fetcher.suggest(word):
                     suggest_counter[w] += 1
                     suggest_src[w].add(word)
-            except (CaptchaError, BudgetExceeded):
+            except (CaptchaError, SessionExpiredError, BudgetExceeded):
                 raise
             except Exception:
                 pass                                    # 联想失败不毁广扫
@@ -210,6 +210,15 @@ def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
             s.items_saved = sum(len(v) for v in broad_records.values())
             _finish_suggest(s, suggest_counter, suggest_src, keywords, out_dir)
             return s                                    # 预算收工：不进深挖
+        except SessionExpiredError as e:
+            s.session_expired = True
+            s.errors.append(f"[登录失效] {e}；cookie 已过期，需 Kun 刷新后重跑")
+            if last_done:
+                db.set_guard(conn, "funnel_cursor", last_done)
+            s.keywords_ok = s.broad_ok
+            s.items_saved = sum(len(v) for v in broad_records.values())
+            _finish_suggest(s, suggest_counter, suggest_src, keywords, out_dir)
+            return s                                    # 登录失效：不进深挖、不进冷却
         if records is None:
             s.keywords_failed += 1
         else:
@@ -240,6 +249,10 @@ def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
         except BudgetExceeded as e:
             s.budget_exhausted = True
             s.errors.append(f"[预算收工] {e}")
+            break
+        except SessionExpiredError as e:
+            s.session_expired = True
+            s.errors.append(f"[登录失效] {e}；cookie 已过期，需 Kun 刷新后重跑")
             break
         s.deep_words.append(word)
         s.items_saved += added
@@ -291,7 +304,7 @@ def _deep_one(conn, fetcher, word, kw_id, run_date, s, records) -> int:
     pending_fuse = None
     try:
         r = fetcher.search(word, 2)
-    except BudgetExceeded:
+    except (BudgetExceeded, SessionExpiredError):
         db.replace_snapshots(conn, run_date, kw_id, records)
         db.mark_attempt(conn, run_date, kw_id, "partial")
         raise
@@ -315,7 +328,7 @@ def _deep_one(conn, fetcher, word, kw_id, run_date, s, records) -> int:
             try:
                 rec.want_count = get_want_cached(conn, fetcher, rec.item_id,
                                                  run_date, s)
-            except (CaptchaError, BudgetExceeded):
+            except (CaptchaError, SessionExpiredError, BudgetExceeded):
                 db.replace_snapshots(conn, run_date, kw_id, records)
                 db.mark_attempt(conn, run_date, kw_id, "partial")
                 raise

@@ -8,7 +8,7 @@
   python main.py --mock       # 离线回归：读 sample_search.json 走全链路（不出网，
                               #   写 runtime\\mock\\，不污染真实库）
 
-退出码: 0 成功或预算达顶优雅收工 / 1 部分失败 / 2 熔断或冷却锁拒绝 / 3 致命错误
+退出码: 0 成功或预算达顶优雅收工 / 1 部分失败或登录失效(cookie过期) / 2 熔断或冷却锁拒绝 / 3 致命错误
 风控四条(2027-01-01): 单轮150/单日300请求硬顶、冷却24h落盘+探针恢复阶梯
 (10->25->50/天)、传输层统一节流(搜索25-40s/详情12-20s)、详情3天缓存。
 """
@@ -22,7 +22,7 @@ import funnel as funnel_mod
 import db
 import metrics
 import snowball
-from fetcher import CaptchaError, HttpFetcher, MockFetcher
+from fetcher import CaptchaError, HttpFetcher, MockFetcher, SessionExpiredError
 from guard import BudgetExceeded, RequestGate
 
 
@@ -115,6 +115,14 @@ def main() -> int:
                     db.finish_run(conn, run_id, "budget", len(keywords), 0, 0, 0, str(e))
                     print(f"[探针] 预算不足发探针（{e}），今日收工。")
                     return 0
+                except SessionExpiredError as e:
+                    # 登录失效不进风控冷却递增、探针待验保留：刷新 cookie 后重探
+                    db.finish_run(conn, run_id, "session_expired", len(keywords), 0,
+                                  len(keywords), 0, f"探针登录失效: {e}")
+                    _write_alert(run_date, [f"探针登录失效: {e}"], kind="session")
+                    print(f"[探针] ✗ 登录失效（cookie 已过期），请 Kun 刷新 cookie 后重跑；"
+                          f"不进风控冷却、探针待验保留。")
+                    return 1
                 if not pr.ok:
                     db.finish_run(conn, run_id, "partial", len(keywords), 0,
                                   len(keywords), 0, f"探针失败: {pr.error}")
@@ -161,6 +169,10 @@ def main() -> int:
                 hours, until = record_captcha(conn)
                 print(f"[冷却] 熔断状态落盘：冷却 {hours} 小时至 {until}，"
                       f"到期后先探针恢复（--force 可越过，慎用）。")
+        elif getattr(summary, "session_expired", False):
+            run_status, exit_code = "session_expired", 1
+            _write_alert(run_date, summary.errors, kind="session")
+            print("[登录失效] cookie 已过期需 Kun 刷新；不进风控冷却递增。")
         elif getattr(summary, "budget_exhausted", False):
             run_status, exit_code = "budget", 0   # 预算收工非错误，已采照常出报告
         elif summary.keywords_failed:
@@ -188,15 +200,26 @@ def main() -> int:
         try:
             # 漏斗广扫已全量调联想，滚雪球不再重复调（省请求）；熔断同样跳过
             sb = snowball.run(conn, fetcher, run_date, out_dir=out_dir if args.mock else None,
-                              skip_suggest=bool(args.funnel or (summary and (summary.captcha or summary.budget_exhausted))),
+                              skip_suggest=bool(args.funnel or (summary and (summary.captcha or summary.budget_exhausted or summary.session_expired))),
                               skip_reason=("漏斗广扫已全量调联想，滚雪球不重复调"
-                                           if args.funnel and not (summary and (summary.captcha or summary.budget_exhausted))
-                                           else "熔断/预算收工日联想源跳过（不硬闯不超顶）"))
+                                           if args.funnel and not (summary and (summary.captcha or summary.budget_exhausted or summary.session_expired))
+                                           else "熔断/预算/登录失效日联想源跳过（不硬闯不超顶）"))
             print(f"[滚雪球] 词池 种子{sb.pool.get('seed', 0)}+雪球active"
                   f"{sb.pool.get('active', 0)}/{config.ACTIVE_POOL_CAP} "
                   f"+trial{sb.pool.get('trial', 0)}；新进 trial {len(sb.admits)} 词，"
                   f"状态机动作 {len(sb.transitions)} 次"
                   + (f"；联想源降级: {sb.suggest_error}" if sb.suggest_error else ""))
+        except SessionExpiredError as e:
+            if summary is not None:
+                summary.session_expired = True
+            print(f"[滚雪球] 登录失效（cookie 已过期需 Kun 刷新）: {e}")
+        except CaptchaError as e:
+            if summary is not None and not summary.captcha:
+                summary.captcha = True
+                if not args.mock:
+                    hours, until = record_captcha(conn)
+                    print(f"[冷却] 滚雪球联想熔断落盘：冷却 {hours} 小时至 {until}。")
+            print(f"[滚雪球] 风控熔断: {e}")
         except Exception as e:
             print(f"[滚雪球] 失败（榜单照常，明日重试）: {type(e).__name__}: {e}")
 
@@ -289,17 +312,26 @@ def _guard_note(summary) -> str | None:
     if summary.captcha:
         parts.append(f"熔断冷却 {config.CAPTCHA_COOLDOWN_HOURS}h 起（递增封顶 "
                      f"{config.COOLDOWN_MAX_HOURS}h），到期探针恢复")
+    if getattr(summary, "session_expired", False):
+        parts.append("登录失效停轮：cookie 已过期需 Kun 刷新（不进风控冷却）")
     return "；".join(parts) if parts else None
 
 
-def _write_alert(run_date: str, errors: list[str]) -> None:
-    """滑块熔断告警文件（现阶段无人值守的替代通知，将来接告警模块）。"""
+def _write_alert(run_date: str, errors: list[str], kind: str = "captcha") -> None:
+    """告警文件（四分法区分）：captcha=风控熔断进冷却；session=登录失效等刷新 cookie。"""
     config.ALERT_DIR.mkdir(parents=True, exist_ok=True)
     import datetime as _dt
-    content = (f"# 风控告警 {run_date}\n\n"
+    if kind == "session":
+        title, body = "登录失效告警", ("当日采集因登录失效停轮（cookie 已过期，零重试，"
+                                       "不进风控冷却递增）。已采数据照常出报告。"
+                                       "人工处理：Kun 刷新 runtime\\cookies.txt 后重跑。")
+    else:
+        title, body = "风控告警", ("当日采集已熔断（命中滑块/风控，不重试不硬闯，"
+                                   "进 24h 冷却递增、到期探针恢复）。"
+                                   "已采数据照常出报告。")
+    content = (f"# {title} {run_date}\n\n"
                f"时间: {_dt.datetime.now():%Y-%m-%d %H:%M:%S}\n\n"
-               "当日采集已熔断（命中滑块/风控，不重试不硬闯）。\n"
-               "已采数据照常出报告。人工处理：过一段时间再跑，或检查 cookies 是否失效。\n\n"
+               f"{body}\n\n"
                "## 错误明细\n" + "\n".join(f"- {e}" for e in errors) + "\n")
     (config.ALERT_DIR / f"alert_{run_date}.md").write_text(content, encoding="utf-8")
     print(f"[告警] 已写入 {config.ALERT_DIR / f'alert_{run_date}.md'}")

@@ -1,0 +1,4 @@
+# 2026-12-31 本地 .venv 实测版本（Python 3.13.7）
+requests==2.32.3
+curl_cffi==0.17.1
+jieba==0.42.1

@@ -92,6 +92,8 @@ def main() -> int:
     # 生产可能关掉新词挖掘（SNOWBALL_ADMIT_NEW=False，2026-10-26 起默认关）；本回归要测准入路径本身，强制开
     admit_backup = config.SNOWBALL_ADMIT_NEW
     config.SNOWBALL_ADMIT_NEW = True
+    hits_backup = config.NGRAM_MIN_HITS
+    config.NGRAM_MIN_HITS = 10   # 合成语料规模小，生产门槛 15 在此无候选可测
 
     conn = db.get_conn(DB_PATH)
     db.init_db(conn)
@@ -220,6 +222,7 @@ def main() -> int:
     finally:
         config.SNOWBALL_USE_JIEBA = jieba_backup
         config.SNOWBALL_ADMIT_NEW = admit_backup
+        config.NGRAM_MIN_HITS = hits_backup
 
     print("\n全部断言通过 √")
     shutil.rmtree(TMP, ignore_errors=True)

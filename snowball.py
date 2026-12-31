@@ -26,6 +26,7 @@
   种子词（source=seed）不进状态机、不占 ACTIVE_POOL_CAP、不可被淘汰
 """
 import difflib
+import math
 import json
 import os
 import random
@@ -188,7 +189,7 @@ def mine_ngrams(conn, run_date: str, winners: set[str] | None = None
         if any(b in gram for b in config.BLACKLIST):
             continue
         if len(gram) <= config.CAND_MAX_CHARS and len(ids) >= max(2, config.NGRAM_MIN_HITS // 2):
-            modifiers.append((gram, float(sum(want_map.get(i) or 0 for i in ids)), len(ids)))
+            modifiers.append((gram, float(sum(math.log1p(want_map.get(i) or 0) for i in ids)), len(ids)))  # log 压缩：单个头部老链接不许独占分数
     modifiers = _dedup_modifiers(modifiers)
     modifiers.sort(key=lambda m: (-m[1], -len(m[0])))
 
@@ -207,7 +208,7 @@ def mine_ngrams(conn, run_date: str, winners: set[str] | None = None
         families.setdefault(frozenset(ids), []).append(gram)
     cands: list[Candidate] = []
     for ids, grams in families.items():
-        score = float(sum(want_map.get(i) or 0 for i in ids))
+        score = float(sum(math.log1p(want_map.get(i) or 0) for i in ids))  # log 压缩，见 modifiers
         best = max(grams, key=lambda g: (len(g), _DIGIT_RE.search(g) is None, g))
         cands.append(Candidate(word=best, source="ngram", score=score, hits=len(ids),
                                ids=frozenset(ids),
@@ -284,7 +285,9 @@ def feedback_winners(conn, run_date: str) -> dict:
     path = _publish_log_path()
     if path is None:
         return info
-    cutoff = time.time() - config.FEEDBACK_MAX_AGE_DAYS * 86400
+    # 新鲜度以 run_date 为基准而非墙钟：历史重放/离线测试结果稳定（修时间炸弹）
+    cutoff = (time.mktime(time.strptime(run_date, "%Y-%m-%d"))
+              - config.FEEDBACK_MAX_AGE_DAYS * 86400)
     ours: list[tuple[str, str]] = []                 # (item_id, 我们的标题)
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -396,7 +399,7 @@ def admit(conn, run_date: str, fetcher: BaseFetcher,
         kept.append(c)
 
     passed = _dedup_candidates(kept)                # 词形同市场簇内留"强且具体"的一个
-    passed.sort(key=lambda c: (c.tier, -len(c.word), -c.score))
+    passed.sort(key=lambda c: (c.tier, -(c.score / max(c.hits, 1)) * (len(c.word) ** 0.5), -c.hits))  # 密度优先、具体短语小幅加权
     chosen = passed[:config.MAX_NEW_WORDS_PER_DAY]
     inserted = db.add_snowball_words(
         conn, [(c.word, c.source, f"score={c.score:g} hits={c.hits} tier={c.tier}"

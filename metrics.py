@@ -1,96 +1,146 @@
 # -*- coding: utf-8 -*-
-"""指标层：当日快照 -> 日聚合 -> 跨关键词打分 -> 输出两个文件。
+"""指标层：当日快照 -> 日聚合（含增量） -> 跨关键词打分 -> 输出两个文件。
 
-hot_keywords.txt  给下游爬虫消费（每行一个关键词，分数降序）
-report_YYYY-MM-DD.md  给人核查（指标明细表 + 异常备注）
+2026-12-31 增量改造口径：
+- 存量想要改中位数（want_median），want_total = 中位数 x 样本在售数，仅作
+  存量参考；旧均值外推被头部老链接严重拉偏（12-23 中位数21/均值315）。
+- 增量指标以同词相邻两期快照为基：Δ想要/天（同商品两期都有想要数者）、
+  新增样本数（新进搜索样本的 item_id，非全站新上架）、增量供需比、
+  新品想要中位数、消失率。无基期时增量列为 None，综合分优雅降级。
+- 样本在售上限 = MAX_PAGES_PER_KEYWORD*30（默认60），是截断样本不是全站供给。
+- 价格带剔除 ≤1 元引流价后计算，剔除率单独报告。
+- 竞争度 = (卖家集中度 + 重复标题率)/2，替代无意义的在售数归一化。
 """
 import datetime as dt
+import math
+import re
+import statistics
 from pathlib import Path
 
 import config
 import db
 
 
+def _median(vals):
+    return float(statistics.median(vals)) if vals else None
+
+
 # ---------- 聚合 ----------
 
 def build_daily_stats(conn, run_date: str) -> None:
-    """当日快照聚合进 daily_keyword_stats。空结果词也记一行 0（正常业务态）。
-
-    想要数是抽样采集的（config.DETAIL_SAMPLE_SIZE），总量 = 采样均值 x 在售数。
-    关键词排序只需分辨量级差异，估算足够；采样失败（n=0）时 want_total 记 0。
-    """
-    for word, kw_id in db.get_crawl_words(conn).items():   # active + trial 都要出聚合行
+    """当日快照聚合进 daily_keyword_stats。空结果词也记一行 0（正常业务态）。"""
+    for word, kw_id in db.get_crawl_words(conn).items():
         rows = db.get_snapshot_rows(conn, run_date, kw_id)
-        prices = sorted(r["price"] for r in rows if r["price"] is not None)
+        all_prices = [r["price"] for r in rows if r["price"] is not None]
+        prices = sorted(p for p in all_prices if p > 1)   # 剔除 ≤1 元引流价
+        bait_rate = (1 - len(prices) / len(all_prices)) if all_prices else None
         nicks = {r["seller_nick"] for r in rows if r["seller_nick"]}
         item_count = len({r["item_id"] for r in rows})
         wants = [r["want_count"] for r in rows if r["want_count"] is not None]
         want_avg = (sum(wants) / len(wants)) if wants else None
+        want_median = _median(wants)
+        titles = [re.sub(r"\s+", "", (r["title"] or "").lower()) for r in rows]
+        seller_conc = 1 - len(nicks) / item_count if item_count else 0.0
+        dup_rate = 1 - len(set(titles)) / item_count if item_count else 0.0
+        competition = round((seller_conc + dup_rate) / 2, 4) if item_count else None
+
+        # ---- 增量（相邻两期同词快照）----
+        prev_date = db.get_prev_snapshot_date(conn, kw_id, run_date)
+        delta_per_day = new_items = inc_ratio = new_want_median = gone_rate = None
+        if prev_date:
+            prev_rows = db.get_snapshot_rows(conn, prev_date, kw_id)
+            prev = {r["item_id"]: r["want_count"] for r in prev_rows}
+            cur = {r["item_id"]: r["want_count"] for r in rows}
+            days = max((dt.date.fromisoformat(run_date)
+                        - dt.date.fromisoformat(prev_date)).days, 1)
+            deltas = [cur[i] - prev[i] for i in cur.keys() & prev.keys()
+                      if cur[i] is not None and prev[i] is not None]
+            if deltas:
+                delta_per_day = round(sum(deltas) / days, 3)
+            new_ids = cur.keys() - prev.keys()
+            new_items = len(new_ids)
+            new_want_median = _median([cur[i] for i in new_ids
+                                       if cur[i] is not None])
+            gone_rate = round(len(prev.keys() - cur.keys()) / len(prev), 4) \
+                if prev else None
+            if delta_per_day is not None:
+                inc_ratio = round(delta_per_day / max(new_items, 1), 4)
+
         stats = {
             "item_count": item_count,
-            "want_total": round(want_avg * item_count) if want_avg is not None else 0,
+            "want_total": round(want_median * item_count) if want_median else 0,
             "want_sampled_n": len(wants),
             "want_sampled_avg": want_avg,
+            "want_median": want_median,
             "seller_count": len(nicks),
             "price_p25": _percentile(prices, 0.25),
             "price_p50": _percentile(prices, 0.50),
             "price_p75": _percentile(prices, 0.75),
+            "price_bait_rate": round(bait_rate, 4) if bait_rate is not None else None,
+            "delta_want_per_day": delta_per_day,
+            "new_items": new_items,
+            "inc_ratio": inc_ratio,
+            "new_want_median": new_want_median,
+            "gone_rate": gone_rate,
+            "competition": competition,
+            "prev_date": prev_date,
         }
         db.upsert_stats(conn, run_date, kw_id, stats)
+
+
+def _signed_log(v):
+    return math.copysign(math.log1p(abs(v)), v) if v is not None else None
 
 
 # ---------- 打分 ----------
 
 def compute_scores(conn, run_date: str) -> tuple[list[dict], list[dict], dict]:
-    """跨关键词打分。
-
-    返回 (scored 降序列表, 零在售词列表, meta)。
-    每行附: D供需比 V规模 G增速(可None) 竞争度 各归一化值与最终权重分。
-    """
+    """跨关键词打分。有增量数据：增量供需0.35/Δ规模0.25/新品速度0.2/竞争0.2；
+    无增量（首期/新词）：存量想要中位数 + 竞争度，按可用权重再归一化。"""
     stat_rows = [dict(r) for r in db.get_stats_rows(conn, run_date)]
-    bases = db.get_growth_bases(conn, run_date)
-    scored = [r for r in stat_rows if r["item_count"] > 0]
-    zeros = [r for r in stat_rows if r["item_count"] == 0]
+    scored = [r for r in stat_rows if r["item_count"] > 0 and r.get("state") != "retired"]  # 退役词历史行不进榜
+    zeros = [r for r in stat_rows if r["item_count"] == 0 and r.get("state") != "retired"]
+    for r in scored:   # 老库行可能缺新列值，统一兜底
+        for k in ("want_median", "price_bait_rate", "delta_want_per_day",
+                  "new_items", "inc_ratio", "new_want_median", "gone_rate",
+                  "competition", "prev_date"):
+            r.setdefault(k, None)
+        r["D"] = r["inc_ratio"] if r["inc_ratio"] is not None else \
+            (r["want_median"] or 0)   # 兼容旧字段名：优先增量供需比
 
-    for r in scored:
-        r["D"] = r["want_total"] / max(r["item_count"], 1)
-        r["V"] = r["want_total"]
-        r["growth"], r["base_days_ago"] = None, None
-        base = bases.get(r["keyword_id"])
-        if base:
-            base_date, base_want = base
-            g = (r["want_total"] - base_want) / max(base_want, 1)
-            lo, hi = config.GROWTH_CLIP
-            r["growth"] = max(lo, min(hi, g))
-            r["base_days_ago"] = (dt.date.fromisoformat(run_date)
-                                  - dt.date.fromisoformat(base_date)).days
-
-    # min-max 归一化到 0~1（组内 max==min 时全组记 0.5）
-    d_norm = _norm_map([(r["keyword_id"], r["D"]) for r in scored])
-    v_norm = _norm_map([(r["keyword_id"], r["V"]) for r in scored])
-    g_norm = _norm_map([(r["keyword_id"], r["growth"]) for r in scored
-                        if r["growth"] is not None])
-    c_norm = _norm_map([(r["keyword_id"], r["item_count"]) for r in scored])
+    inc_norm = _norm_map([(r["keyword_id"], _signed_log(r["inc_ratio"]))
+                          for r in scored if r["inc_ratio"] is not None])
+    dv_norm = _norm_map([(r["keyword_id"], _signed_log(r["delta_want_per_day"]))
+                         for r in scored if r["delta_want_per_day"] is not None])
+    nw_norm = _norm_map([(r["keyword_id"], math.log1p(r["new_want_median"]))
+                         for r in scored if r["new_want_median"] is not None])
+    stock_norm = _norm_map([(r["keyword_id"], math.log1p(r["want_median"] or 0))
+                            for r in scored])
+    c_norm = _norm_map([(r["keyword_id"], r["competition"] or 0) for r in scored])
 
     for r in scored:
         kid = r["keyword_id"]
-        # (权重, 归一化值)；竞争度负向取 1-C。缺增速的行权重再归一化（warm-up 天然降级）
-        parts = [(config.WEIGHT_DEMAND_SUPPLY, d_norm.get(kid, 0.5)),
-                 (config.WEIGHT_VOLUME, v_norm.get(kid, 0.5)),
-                 (config.WEIGHT_COMPETITION, 1 - c_norm.get(kid, 0.5))]
-        if kid in g_norm:
-            parts.append((config.WEIGHT_GROWTH, g_norm[kid]))
+        if kid in inc_norm:
+            parts = [(config.WEIGHT_INC_RATIO, inc_norm[kid]),
+                     (config.WEIGHT_DELTA_VOLUME, dv_norm.get(kid, 0.5)),
+                     (config.WEIGHT_NEW_WANT, nw_norm.get(kid, 0.5)),
+                     (config.WEIGHT_COMPETITION, 1 - c_norm.get(kid, 0.5))]
+            r["score_basis"] = "增量"
+        else:
+            parts = [(config.WEIGHT_INC_RATIO + config.WEIGHT_DELTA_VOLUME
+                      + config.WEIGHT_NEW_WANT, stock_norm.get(kid, 0.5)),
+                     (config.WEIGHT_COMPETITION, 1 - c_norm.get(kid, 0.5))]
+            r["score_basis"] = "存量降级"
         w_sum = sum(w for w, _ in parts)
         r["score"] = round(sum(w * v for w, v in parts) / w_sum, 4)
         r["small_sample"] = r["item_count"] < config.MIN_SAMPLE_SIZE
+        r["growth"], r["base_days_ago"] = None, None   # 旧增速口径已退役
 
     scored.sort(key=lambda r: r["score"], reverse=True)
-
-    first_date = db.get_first_collected_date(conn)
-    warmup_day = (dt.date.fromisoformat(run_date) - dt.date.fromisoformat(first_date)).days + 1 \
-        if first_date else 0
-    meta = {"warmup_day": warmup_day,
-            "growth_ready": any(r["growth"] is not None for r in scored)}
+    meta = {"periods": db.get_collected_days(conn),
+            "inc_ready": any(r["inc_ratio"] is not None for r in scored),
+            "growth_ready": any(r["inc_ratio"] is not None for r in scored),
+            "warmup_day": db.get_collected_days(conn)}
     return scored, zeros, meta
 
 
@@ -120,37 +170,42 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
     lines = [f"# 闲鱼选品日报 {run_date}", ""]
     if run_status:
         lines.append(f"运行: {run_status} | 关键词 {kw_ok}/{kw_total} 成功 | 快照 {items_saved} 条")
-    if meta["warmup_day"]:
-        if meta["growth_ready"]:
-            lines.append(f"冷启动第 {meta['warmup_day']} 天：增速指标已启用")
-        else:
-            lines.append(f"冷启动第 {meta['warmup_day']} 天：7日增速需历史数据，预计第 8 天起输出")
+    lines.append(f"已积累 {meta.get('periods', 0)} 期采集数据；"
+                 + ("增量指标已启用（基期见各行备注）" if meta.get("inc_ready")
+                    else "尚无增量基期，综合分按存量降级口径"))
+    lines.append("口径：样本在售上限 "
+                 f"{config.MAX_PAGES_PER_KEYWORD * 30}（截断样本，非全站供给）；"
+                 "新增样本=新进搜索样本的商品，非全站新上架；"
+                 "价格带已剔除 ≤1 元引流价；存量想要为采样中位数。")
     lines.append("")
 
     if scored:
-        lines += ["| 排名 | 关键词 | 状态 | 综合分 | 供需比 | 想要总数 | 在售数 | 增速 | 价格P25/P50/P75 | 备注 |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
+        lines += ["| 排名 | 关键词 | 状态 | 综合分 | 口径 | 增量供需 | Δ想要/天 | 新增样本 | 新品想要中位 | 消失率 | 存量想要中位 | 样本在售 | 价格P25/P50/P75 | 引流价占比 | 备注 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        def fmt(v, nd=1):
+            return "—" if v is None else f"{v:.{nd}f}"
         for i, r in enumerate(scored, 1):
-            growth = f"{r['growth']:+.0%}" if r["growth"] is not None else "—"
-            if r["growth"] is not None and r["base_days_ago"] != 7:
-                growth += f"(较{r['base_days_ago']}天前)"
             notes = []
             if r["small_sample"]:
                 notes.append("样本少")
             if r["item_count"] > 0 and r["want_sampled_n"] == 0:
                 notes.append("想要数采样失败")
+            if r.get("prev_date"):
+                notes.append(f"基期{r['prev_date']}")
             if config.SNOWBALL_ENABLED and r.get("state") == "active" \
                     and r.get("source") != "seed" and id(r) not in hot_ids:
-                notes.append("Top-M 外")            # active 但没进今日出品名单
-            # 抽样估算的总数加 ~ 前缀，与精确值区分
-            want_disp = (f"~{r['want_total']}" if 0 < r["want_sampled_n"] < r["item_count"]
-                         else f"{r['want_total']}")
-            note = " ".join(notes)
+                notes.append("Top-M 外")
             price = "-/-/-" if r["price_p50"] is None else \
                 f"{r['price_p25']:.0f}/{r['price_p50']:.0f}/{r['price_p75']:.0f}"
-            lines.append(f"| {i} | {r['keyword']} | {_state_tag(r, run_date)} | {r['score']:.2f} "
-                         f"| {r['D']:.1f} | {want_disp} | {r['item_count']} | {growth} "
-                         f"| {price} | {note} |")
+            bait = "—" if r.get("price_bait_rate") is None else f"{r['price_bait_rate']:.0%}"
+            gone = "—" if r.get("gone_rate") is None else f"{r['gone_rate']:.0%}"
+            lines.append(
+                f"| {i} | {r['keyword']} | {_state_tag(r, run_date)} | {r['score']:.2f} "
+                f"| {r.get('score_basis','')} | {fmt(r.get('inc_ratio'),2)} "
+                f"| {fmt(r.get('delta_want_per_day'),1)} | {r.get('new_items') if r.get('new_items') is not None else '—'} "
+                f"| {fmt(r.get('new_want_median'),0)} | {gone} "
+                f"| {fmt(r.get('want_median'),0)} | {r['item_count']} "
+                f"| {price} | {bait} | {' '.join(notes)} |")
     else:
         lines.append("（当日无有效在售数据）")
     lines.append("")

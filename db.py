@@ -51,7 +51,16 @@ CREATE TABLE IF NOT EXISTS daily_keyword_stats (
     price_p50    REAL,
     price_p75    REAL,
     want_sampled_n   INTEGER,                 -- 实际采到想要数的商品数（0=采样失败）
-    want_sampled_avg REAL,                    -- 采样均值
+    want_sampled_avg REAL,                    -- 采样均值（参考列，存量口径已改中位数）
+    want_median      REAL,                    -- 采样想要中位数（存量口径，抗头部拉偏）
+    price_bait_rate  REAL,                    -- ≤1元引流价占比（价格带已剔除后计算）
+    delta_want_per_day REAL,                  -- 同商品相邻两期想要差/天（增量需求）
+    new_items        INTEGER,                 -- 新进样本数（上期样本没有的 item_id）
+    inc_ratio        REAL,                    -- 增量供需比 = delta_want_per_day / max(new_items,1)
+    new_want_median  REAL,                    -- 新进样本想要中位数（起量速度）
+    gone_rate        REAL,                    -- 消失率 = 上期样本本期不在的占比
+    competition      REAL,                    -- 竞争度 0~1 = (卖家集中度+重复标题率)/2
+    prev_date        TEXT,                    -- 增量基期日期（无基期为 NULL）
     PRIMARY KEY (crawl_date, keyword_id)
 );
 
@@ -90,6 +99,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "want_sampled_n" not in cols:
         conn.execute("ALTER TABLE daily_keyword_stats ADD COLUMN want_sampled_n INTEGER")
         conn.execute("ALTER TABLE daily_keyword_stats ADD COLUMN want_sampled_avg REAL")
+    for col, ddl in (("want_median", "REAL"), ("price_bait_rate", "REAL"),
+                     ("delta_want_per_day", "REAL"), ("new_items", "INTEGER"),
+                     ("inc_ratio", "REAL"), ("new_want_median", "REAL"),
+                     ("gone_rate", "REAL"), ("competition", "REAL"),
+                     ("prev_date", "TEXT")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE daily_keyword_stats ADD COLUMN {col} {ddl}")
     # 滚雪球词池（PLAN #7）：老库 keywords 全是种子词，默认值即正确语义
     kcols = {r[1] for r in conn.execute("PRAGMA table_info(keywords)")}
     for col, ddl in (("source", "TEXT NOT NULL DEFAULT 'seed'"),
@@ -259,7 +275,7 @@ def replace_snapshots(conn: sqlite3.Connection, run_date: str, keyword_id: int,
 def get_snapshot_rows(conn: sqlite3.Connection, run_date: str, keyword_id: int) -> list:
     """当日某词全部快照（聚合用）：返回 sqlite3.Row 列表"""
     return conn.execute(
-        "SELECT item_id, price, want_count, seller_nick FROM item_snapshots "
+        "SELECT item_id, title, price, want_count, seller_nick FROM item_snapshots "
         "WHERE crawl_date=? AND keyword_id=?",
         (run_date, keyword_id),
     ).fetchall()
@@ -270,13 +286,28 @@ def upsert_stats(conn: sqlite3.Connection, run_date: str, keyword_id: int,
     conn.execute(
         "INSERT OR REPLACE INTO daily_keyword_stats"
         "(crawl_date, keyword_id, item_count, want_total, seller_count, "
-        " price_p25, price_p50, price_p75, want_sampled_n, want_sampled_avg) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        " price_p25, price_p50, price_p75, want_sampled_n, want_sampled_avg, "
+        " want_median, price_bait_rate, delta_want_per_day, new_items, inc_ratio, "
+        " new_want_median, gone_rate, competition, prev_date) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run_date, keyword_id, stats["item_count"], stats["want_total"],
          stats["seller_count"], stats["price_p25"], stats["price_p50"],
-         stats["price_p75"], stats["want_sampled_n"], stats["want_sampled_avg"]),
+         stats["price_p75"], stats["want_sampled_n"], stats["want_sampled_avg"],
+         stats.get("want_median"), stats.get("price_bait_rate"),
+         stats.get("delta_want_per_day"), stats.get("new_items"),
+         stats.get("inc_ratio"), stats.get("new_want_median"),
+         stats.get("gone_rate"), stats.get("competition"), stats.get("prev_date")),
     )
     conn.commit()
+
+
+def get_prev_snapshot_date(conn: sqlite3.Connection, keyword_id: int,
+                           run_date: str) -> str | None:
+    """某词在 run_date 之前最近一个有快照的日期（增量基期）。无则 None。"""
+    row = conn.execute(
+        "SELECT MAX(crawl_date) AS d FROM item_snapshots "
+        "WHERE keyword_id=? AND crawl_date<?", (keyword_id, run_date)).fetchone()
+    return row["d"] if row else None
 
 
 def get_stats_rows(conn: sqlite3.Connection, run_date: str) -> list:
@@ -306,7 +337,7 @@ def get_growth_bases(conn: sqlite3.Connection, today: str) -> dict[int, tuple]:
 
 def get_collected_days(conn: sqlite3.Connection) -> int:
     """已积累的采集天数（冷启动进度用）"""
-    row = conn.execute("SELECT COUNT(DISTINCT crawl_date) AS n FROM daily_keyword_stats").fetchone()
+    row = conn.execute("SELECT COUNT(DISTINCT crawl_date) AS n FROM item_snapshots").fetchone()  # 只算真有快照的期，失败日的零行不算
     return row["n"] if row else 0
 
 

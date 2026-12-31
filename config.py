@@ -16,6 +16,7 @@ SAMPLE_PATH = RUNTIME_DIR / "sample_search.json"      # 首次成功响应样本
 HOT_KEYWORDS_PATH = RUNTIME_DIR / "hot_keywords.txt"  # 下游爬虫消费的输出
 ALERT_DIR = RUNTIME_DIR / "alerts"
 KEYWORDS_FILE = BASE_DIR / "keywords.txt"
+PROBE_KEYWORDS_FILE = BASE_DIR / "keywords_probe.txt"  # 漏斗探针词（state=probe，普通采集不含）
 
 # ---------- 接口 ----------
 SEARCH_API_URL = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemtopsearch.pc.search/1.0/"
@@ -164,6 +165,19 @@ SUGGEST_ENABLED = True               # 接口失败自动降级（n-gram 独撑�
 FEEDBACK_PUBLISH_LOG = ""
 FEEDBACK_BOOST = 3.0                 # 反馈命中的候选分数乘数（雪往钱多处滚）
 FEEDBACK_MAX_AGE_DAYS = 60           # 只看发布距今 N 天内的自家品（太老的市场信号过期）
+
+# ---------- 漏斗模式（2026-12-31：广扫发现品类 + 深挖验证供需） ----------
+# 广扫：全词池（种子+trial+探针）只调搜索第1页+联想（2请求/词，零详情）；
+# 深挖：广扫分前 FUNNEL_DEEP_N 词补第2页+详情采样（1+DETAIL_SAMPLE_SIZE 请求/词）。
+# 请求预算硬顶：预估超限自动砍深挖数（200词广扫400 + 深挖22x9=598 <= 600）。
+FUNNEL_DEEP_N = 30
+FUNNEL_REQUEST_BUDGET = 600
+# 最新发布排序供给增量（预留，默认关）：sortField/sortValue 的真实参数值未经实测
+# 确认（冷却期不联网验证），开启前须在浏览器 DevTools 抓一次「最新发布」排序的
+# 搜索请求核对参数，填入下面两项再置 True。切勿猜值默认开启。
+LATEST_SORT_ENABLED = False
+LATEST_SORT_FIELD = ""   # 待实测确认
+LATEST_SORT_VALUE = ""   # 待实测确认
 
 # 出词与联动
 TOP_M_OUTPUT = 60                    # hot_keywords.txt 只出 active 复合分 Top-M（给 restock）；2026-10-26 25→60：调研批加 37 词后 active 将至 ~53，25 会让过半新词出不了货

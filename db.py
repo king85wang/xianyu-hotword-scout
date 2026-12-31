@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS daily_keyword_stats (
     competition      REAL,                    -- 竞争度 0~1 = (卖家集中度+重复标题率)/2
     prev_date        TEXT,                    -- 增量基期日期（无基期为 NULL）
     crawl_status     TEXT,                    -- ok/partial/failed/not_crawled：区分真零在售与熔断未采
+    fresh_rate       REAL,                    -- 7天内发布占比（publish_time 可解析者中；无可解析为 NULL）
+    seller_top_share REAL,                    -- 头部卖家商品占比（卖家集中度细化）
     PRIMARY KEY (crawl_date, keyword_id)
 );
 
@@ -114,7 +116,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
                      ("delta_want_per_day", "REAL"), ("new_items", "INTEGER"),
                      ("inc_ratio", "REAL"), ("new_want_median", "REAL"),
                      ("gone_rate", "REAL"), ("competition", "REAL"),
-                     ("prev_date", "TEXT"), ("crawl_status", "TEXT")):
+                     ("prev_date", "TEXT"), ("crawl_status", "TEXT"),
+                     ("fresh_rate", "REAL"), ("seller_top_share", "REAL")):
         if col not in cols:
             conn.execute(f"ALTER TABLE daily_keyword_stats ADD COLUMN {col} {ddl}")
     # 滚雪球词池（PLAN #7）：老库 keywords 全是种子词，默认值即正确语义
@@ -190,6 +193,44 @@ def get_crawl_words(conn: sqlite3.Connection) -> dict[str, int]:
     """当日要爬的词 = 全部 active + trial（种子词 state 恒为 active，天然包含）。"""
     rows = conn.execute(
         "SELECT keyword_id, keyword FROM keywords WHERE state IN ('active', 'trial')"
+    ).fetchall()
+    return {r["keyword"]: r["keyword_id"] for r in rows}
+
+
+def sync_probe_keywords(conn: sqlite3.Connection, words: list[str]) -> dict[str, int]:
+    """keywords_probe.txt -> keywords 表 state='probe'（漏斗专用，普通采集不含）。
+
+    已是种子/trial/active 的词不降级（ON CONFLICT 只更新 source='probe' 的行）；
+    探针文件删掉的探针词退役。get_crawl_words 只取 active/trial，
+    探针天然不进普通采集集（今晚补采词量不变靠这条）。
+    """
+    for word in words:
+        conn.execute(
+            "INSERT INTO keywords(keyword, source, state, state_since, active) "
+            "VALUES(?, 'probe', 'probe', date('now', 'localtime'), 0) "
+            "ON CONFLICT(keyword) DO UPDATE SET state='probe', active=0 "
+            "WHERE keywords.source='probe'",
+            (word,),
+        )
+    if words:
+        conn.execute(
+            "UPDATE keywords SET active=0, state='retired', "
+            "state_since=date('now', 'localtime') "
+            "WHERE source='probe' AND state='probe' AND keyword NOT IN (%s)"
+            % ",".join("?" * len(words)),
+            tuple(words),
+        )
+    conn.commit()
+    rows = conn.execute(
+        "SELECT keyword_id, keyword FROM keywords WHERE state='probe'").fetchall()
+    return {r["keyword"]: r["keyword_id"] for r in rows}
+
+
+def get_funnel_words(conn: sqlite3.Connection) -> dict[str, int]:
+    """漏斗词池 = active + trial + probe。普通模式永远不走这里。"""
+    rows = conn.execute(
+        "SELECT keyword_id, keyword FROM keywords "
+        "WHERE state IN ('active', 'trial', 'probe')"
     ).fetchall()
     return {r["keyword"]: r["keyword_id"] for r in rows}
 
@@ -309,7 +350,8 @@ def replace_snapshots(conn: sqlite3.Connection, run_date: str, keyword_id: int,
 def get_snapshot_rows(conn: sqlite3.Connection, run_date: str, keyword_id: int) -> list:
     """当日某词全部快照（聚合用）：返回 sqlite3.Row 列表"""
     return conn.execute(
-        "SELECT item_id, title, price, want_count, seller_nick FROM item_snapshots "
+        "SELECT item_id, title, price, want_count, seller_nick, publish_time "
+        "FROM item_snapshots "
         "WHERE crawl_date=? AND keyword_id=?",
         (run_date, keyword_id),
     ).fetchall()
@@ -322,8 +364,9 @@ def upsert_stats(conn: sqlite3.Connection, run_date: str, keyword_id: int,
         "(crawl_date, keyword_id, item_count, want_total, seller_count, "
         " price_p25, price_p50, price_p75, want_sampled_n, want_sampled_avg, "
         " want_median, price_bait_rate, delta_want_per_day, new_items, inc_ratio, "
-        " new_want_median, gone_rate, competition, prev_date, crawl_status) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " new_want_median, gone_rate, competition, prev_date, crawl_status, "
+        " fresh_rate, seller_top_share) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run_date, keyword_id, stats["item_count"], stats["want_total"],
          stats["seller_count"], stats["price_p25"], stats["price_p50"],
          stats["price_p75"], stats["want_sampled_n"], stats["want_sampled_avg"],
@@ -331,7 +374,8 @@ def upsert_stats(conn: sqlite3.Connection, run_date: str, keyword_id: int,
          stats.get("delta_want_per_day"), stats.get("new_items"),
          stats.get("inc_ratio"), stats.get("new_want_median"),
          stats.get("gone_rate"), stats.get("competition"), stats.get("prev_date"),
-         stats.get("crawl_status")),
+         stats.get("crawl_status"), stats.get("fresh_rate"),
+         stats.get("seller_top_share")),
     )
     conn.commit()
 

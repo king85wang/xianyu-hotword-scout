@@ -47,7 +47,8 @@ class BaseFetcher(abc.ABC):
     rate_limited: bool = True
 
     @abc.abstractmethod
-    def search(self, keyword: str, page: int) -> FetchResult: ...
+    def search(self, keyword: str, page: int,
+               sort_field: str = "", sort_value: str = "") -> FetchResult: ...
 
     @abc.abstractmethod
     def get_want(self, item_id: str) -> int | None:
@@ -70,10 +71,14 @@ class HttpFetcher(BaseFetcher):
             for k, v in goofish_sign.trans_cookies(raw).items():
                 self.session.cookies.set(k, v, domain=".goofish.com")
 
-    def search(self, keyword: str, page: int) -> FetchResult:
+    def search(self, keyword: str, page: int,
+               sort_field: str = "", sort_value: str = "") -> FetchResult:
         data = dict(config.SEARCH_DATA_TEMPLATE)
         data["keyword"] = keyword
         data["pageNumber"] = page
+        if sort_field or sort_value:   # 最新排序预留（config 开关默认关，参数待实测）
+            data["sortField"] = sort_field
+            data["sortValue"] = sort_value
         data_str = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
         token_attempts = config.TOKEN_RETRY + 1
@@ -244,7 +249,8 @@ class MockFetcher(BaseFetcher):
     def __init__(self, sample_path: Path):
         self._body = json.loads(sample_path.read_text(encoding="utf-8"))
 
-    def search(self, keyword: str, page: int) -> FetchResult:
+    def search(self, keyword: str, page: int,
+               sort_field: str = "", sort_value: str = "") -> FetchResult:
         if page > 1:
             return FetchResult(True, items=[], error="EMPTY")
         parsed = parser_mod.parse_search_response(self._body)

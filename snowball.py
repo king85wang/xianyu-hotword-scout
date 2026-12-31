@@ -352,7 +352,8 @@ def gate(candidate: Candidate, pool_words: list[str]) -> str:
 
 
 def admit(conn, run_date: str, fetcher: BaseFetcher,
-          out_dir: Path | None = None, skip_suggest: bool = False) -> SnowballSummary:
+          out_dir: Path | None = None, skip_suggest: bool = False,
+          skip_reason: str = "熔断日联想源跳过（不硬闯）") -> SnowballSummary:
     """三源汇总 -> 四道门槛 -> 同市场再排重 -> 排序准入（每日 <= MAX_NEW_WORDS_PER_DAY
     词进 trial）。tier=1（反馈加权）优先于 n-gram 分数优先于联想补位。"""
     s = SnowballSummary()
@@ -366,7 +367,7 @@ def admit(conn, run_date: str, fetcher: BaseFetcher,
         s.rejects[reason] = s.rejects.get(reason, 0) + n
     if skip_suggest:
         # 熔断日不硬闯：联想源跳过（零请求），ngram 离线挖掘照常
-        suggest_cands, s.suggest_error = [], "熔断日联想源跳过（不硬闯）"
+        suggest_cands, s.suggest_error = [], skip_reason
     else:
         suggest_cands, s.suggest_error = suggest_candidates(conn, fetcher, run_date)
     for c in suggest_cands:                         # 联想词踩中赢家标题也升钱方向
@@ -500,13 +501,15 @@ def _evict_if_full(conn, run_date: str, actions: list[dict]) -> str:
 # ---------- 每日一轮 ----------
 
 def run(conn, fetcher: BaseFetcher, run_date: str, out_dir: Path | None = None,
-        skip_suggest: bool = False) -> SnowballSummary:
+        skip_suggest: bool = False,
+        skip_reason: str = "熔断日联想源跳过（不硬闯）") -> SnowballSummary:
     """采集+聚合之后调用：状态机迁移 -> 挖词准入 -> 修饰词表。异常由调用方捕获降级。
 
     顺序：先状态机再准入——今日退役的词腾出的市场，当日候选即可顶上。
     """
     transitions = state_machine(conn, run_date)
-    summary = admit(conn, run_date, fetcher, out_dir, skip_suggest=skip_suggest)
+    summary = admit(conn, run_date, fetcher, out_dir, skip_suggest=skip_suggest,
+                    skip_reason=skip_reason)
     summary.transitions = transitions
     pool_rows = db.get_all_words(conn)
     summary.pool = {

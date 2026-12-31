@@ -4,6 +4,7 @@
 用法:
   python main.py              # 正常：采集 -> 入库 -> 指标 -> 输出
   python main.py --score-only # 不采集，只重算当日指标与输出（调试/验证增速）
+  python main.py --funnel     # 漏斗：全词池广扫(搜索+联想) -> 前N深挖(第2页+详情)
   python main.py --mock       # 离线回归：读 sample_search.json 走全链路（不出网，
                               #   写 runtime\\mock\\，不污染真实库）
 
@@ -15,6 +16,7 @@ import sys
 
 import config
 import crawler
+import funnel as funnel_mod
 import db
 import metrics
 import snowball
@@ -29,6 +31,8 @@ def main() -> int:
                     help="跳过当日已有快照的词（熔断冷却后循环续跑用）")
     ap.add_argument("--force", action="store_true",
                     help="越过熔断冷却锁强行采集（账号刚被风控盯上，慎用）")
+    ap.add_argument("--funnel", action="store_true",
+                    help="漏斗模式：广扫全词池(含探针)后深挖前N；默认普通模式不变")
     ap.add_argument("--date", metavar="YYYY-MM-DD", default=None,
                     help="指定采集日期（跨零点补采前一天剩余词用，配合 --resume）")
     args = ap.parse_args()
@@ -57,7 +61,13 @@ def main() -> int:
         # 种子锚点词同步（txt 删掉的种子退役）；采集集合 = active + trial（滚雪球词池）
         words = db.load_keywords_from_file(config.KEYWORDS_FILE)
         db.sync_keywords(conn, words)
-        keywords = db.get_crawl_words(conn)
+        if args.funnel:
+            # 探针词只在漏斗模式同步/采集（state=probe），普通模式词集不变
+            probe_words = db.load_keywords_from_file(config.PROBE_KEYWORDS_FILE)
+            db.sync_probe_keywords(conn, probe_words)
+            keywords = db.get_funnel_words(conn)
+        else:
+            keywords = db.get_crawl_words(conn)
         if args.resume:
             done = {r["keyword_id"] for r in conn.execute(
                 "SELECT DISTINCT keyword_id FROM item_snapshots WHERE crawl_date=?",
@@ -70,7 +80,12 @@ def main() -> int:
         run_id = db.start_run(conn, run_date)
         fetcher = MockFetcher(config.SAMPLE_PATH) if args.mock else HttpFetcher(config.COOKIE_PATH)
         try:
-            summary = crawler.crawl_all(conn, fetcher, keywords, run_date)
+            if args.funnel:
+                summary = funnel_mod.crawl_funnel(
+                    conn, fetcher, keywords, run_date,
+                    out_dir=mock_dir if args.mock else config.RUNTIME_DIR)
+            else:
+                summary = crawler.crawl_all(conn, fetcher, keywords, run_date)
         except Exception as e:                       # 未预期异常 = 致命
             db.finish_run(conn, run_id, "failed", len(keywords), 0, len(keywords), 0, repr(e))
             print(f"[致命] {e}")
@@ -103,14 +118,20 @@ def main() -> int:
 
     # 指标与输出——采集熔断/部分失败也照常出报告（半量好过没有）
     out_dir = mock_dir if args.mock else config.RUNTIME_DIR
-    metrics.build_daily_stats(conn, run_date)
+    metrics.build_daily_stats(
+        conn, run_date,
+        words=db.get_funnel_words(conn) if args.funnel and not args.score_only else None)
 
     # 滚雪球（采集+聚合后：状态机用当日真实数据，挖词用当日快照；失败降级不毁榜单）
     sb = None
     if config.SNOWBALL_ENABLED and not args.score_only:
         try:
+            # 漏斗广扫已全量调联想，滚雪球不再重复调（省请求）；熔断同样跳过
             sb = snowball.run(conn, fetcher, run_date, out_dir=out_dir if args.mock else None,
-                              skip_suggest=bool(summary and summary.captcha))
+                              skip_suggest=bool(args.funnel or (summary and summary.captcha)),
+                              skip_reason=("漏斗广扫已全量调联想，滚雪球不重复调"
+                                           if args.funnel and not (summary and summary.captcha)
+                                           else "熔断日联想源跳过（不硬闯）"))
             print(f"[滚雪球] 词池 种子{sb.pool.get('seed', 0)}+雪球active"
                   f"{sb.pool.get('active', 0)}/{config.ACTIVE_POOL_CAP} "
                   f"+trial{sb.pool.get('trial', 0)}；新进 trial {len(sb.admits)} 词，"

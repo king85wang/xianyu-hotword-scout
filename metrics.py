@@ -19,6 +19,7 @@ from pathlib import Path
 
 import config
 import db
+import funnel as funnel_mod
 
 
 def _median(vals):
@@ -27,10 +28,14 @@ def _median(vals):
 
 # ---------- 聚合 ----------
 
-def build_daily_stats(conn, run_date: str) -> None:
-    """当日快照聚合进 daily_keyword_stats。空结果词也记一行 0（正常业务态）。"""
+def build_daily_stats(conn, run_date: str, words: dict | None = None) -> None:
+    """当日快照聚合进 daily_keyword_stats。空结果词也记一行 0（正常业务态）。
+
+    words=None 时只聚合普通采集集（active+trial，默认行为不变）；
+    漏斗模式传全词池（含 probe），探针词才有日聚合行。
+    """
     attempts = db.get_attempt_statuses(conn, run_date)
-    for word, kw_id in db.get_crawl_words(conn).items():
+    for word, kw_id in (words or db.get_crawl_words(conn)).items():
         rows = db.get_snapshot_rows(conn, run_date, kw_id)
         all_prices = [r["price"] for r in rows if r["price"] is not None]
         prices = sorted(p for p in all_prices if p > 1)   # 剔除 ≤1 元引流价
@@ -88,6 +93,13 @@ def build_daily_stats(conn, run_date: str) -> None:
             # 真零在售 vs 未采：有快照或尝试记录 ok 才算采过；无记录的零行是熔断未采
             "crawl_status": attempts.get(kw_id) or ("ok" if item_count > 0
                                                    else "not_crawled"),
+            # 已有字段指标（零额外请求）：供给新鲜度 + 头部卖家占比。
+            # publish_time 历史全 NULL（接口未给），fresh_rate 恒 None 直到字段恢复。
+            "fresh_rate": funnel_mod.fresh_rate(
+                [type("R", (), {"publish_time": r["publish_time"]})() for r in rows],
+                run_date),
+            "seller_top_share": funnel_mod.seller_top_share(
+                [type("R", (), {"seller_nick": r["seller_nick"]})() for r in rows]),
         }
         db.upsert_stats(conn, run_date, kw_id, stats)
 
@@ -110,7 +122,7 @@ def compute_scores(conn, run_date: str) -> tuple[list[dict], list[dict], dict]:
     for r in scored:   # 老库行可能缺新列值，统一兜底
         for k in ("want_median", "price_bait_rate", "delta_want_per_day",
                   "new_items", "inc_ratio", "new_want_median", "gone_rate",
-                  "competition", "prev_date"):
+                  "competition", "prev_date", "fresh_rate", "seller_top_share"):
             r.setdefault(k, None)
         r["D"] = r["inc_ratio"] if r["inc_ratio"] is not None else \
             (r["want_median"] or 0)   # 兼容旧字段名：优先增量供需比
@@ -188,8 +200,8 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
     lines.append("")
 
     if scored:
-        lines += ["| 排名 | 关键词 | 状态 | 综合分 | 口径 | 增量供需 | Δ想要/天 | 新增样本 | 新品想要中位 | 消失率 | 存量想要中位 | 样本在售 | 价格P25/P50/P75 | 引流价占比 | 备注 |",
-                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        lines += ["| 排名 | 关键词 | 状态 | 综合分 | 口径 | 增量供需 | Δ想要/天 | 新增样本 | 新品想要中位 | 消失率 | 存量想要中位 | 样本在售 | 价格P25/P50/P75 | 引流价占比 | 新品占比 | 卖家Top | 备注 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         def fmt(v, nd=1):
             return "—" if v is None else f"{v:.{nd}f}"
         for i, r in enumerate(scored, 1):
@@ -206,6 +218,8 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
             price = "-/-/-" if r["price_p50"] is None else \
                 f"{r['price_p25']:.0f}/{r['price_p50']:.0f}/{r['price_p75']:.0f}"
             bait = "—" if r.get("price_bait_rate") is None else f"{r['price_bait_rate']:.0%}"
+            fresh = "—" if r.get("fresh_rate") is None else f"{r['fresh_rate']:.0%}"
+            top_share = "—" if r.get("seller_top_share") is None else f"{r['seller_top_share']:.0%}"
             gone = "—" if r.get("gone_rate") is None else f"{r['gone_rate']:.0%}"
             lines.append(
                 f"| {i} | {r['keyword']} | {_state_tag(r, run_date)} | {r['score']:.2f} "
@@ -213,7 +227,7 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
                 f"| {fmt(r.get('delta_want_per_day'),1)} | {r.get('new_items') if r.get('new_items') is not None else '—'} "
                 f"| {fmt(r.get('new_want_median'),0)} | {gone} "
                 f"| {fmt(r.get('want_median'),0)} | {r['item_count']} "
-                f"| {price} | {bait} | {' '.join(notes)} |")
+                f"| {price} | {bait} | {fresh} | {top_share} | {' '.join(notes)} |")
     else:
         lines.append("（当日无有效在售数据）")
     lines.append("")
@@ -244,6 +258,8 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
 
 def _state_tag(row: dict, run_date: str) -> str:
     """榜单状态列：锚点 / trial第N天 / active / retired。"""
+    if row.get("state") == "probe":
+        return "探针"
     if row.get("source") == "seed":
         return "锚点"
     state = row.get("state") or "active"

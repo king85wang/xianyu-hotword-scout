@@ -64,7 +64,10 @@ IMPERSONATE = "chrome131"
 # 2026-10 实测：搜索列表响应已不带想要数（wantNum 恒 0），需逐个商品调详情接口。
 # DETAIL_SAMPLE_SIZE = 每个关键词抽搜索结果前 N 条调详情拿想要数，其余用 均值x在售数 估算。
 # 调小=更省请求更稳，调大=更准；=60(每词2页总量) 时等价全量精确。
-DETAIL_SAMPLE_SIZE = 15
+# 2026-12-31 熔断教训：15 时每词 17 请求、一轮上限约 1326，35 词约 595 请求
+# 58 分钟撞 RGV587。降到 8：每词 10 请求、一轮上限约 780（-41%）；存量口径
+# 已是采样中位数，8 条中位数精度损失小，换风控窗口余量。
+DETAIL_SAMPLE_SIZE = 8
 DETAIL_API_URL = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/"
 DETAIL_DATA_TEMPLATE = {"itemId": "", "needFlash": False}
 
@@ -76,6 +79,13 @@ REQUEST_TIMEOUT = 30         # 单请求超时（秒）
 NETWORK_RETRY = 2            # 网络错误重试次数
 NETWORK_RETRY_WAIT = 5       # 网络重试间隔（秒）
 TOKEN_RETRY = 1              # token 错误重试次数（Set-Cookie 新值重算签名再试一次）
+
+# ---------- 风控熔断补强（2026-12-31） ----------
+CAPTCHA_COOLDOWN_HOURS = 6   # 熔断冷却锁：上次运行 captcha 后 N 小时内拒绝再采
+                             # （12-23 一天撞 7 次熔断的教训）；main.py --force 可越过
+DETAIL_FAIL_STREAK_LIMIT = 10  # 详情接口连续失败达此数 -> 提前熔断（软封禁信号，
+                               # 不把剩余词的详情请求全烧完）；成功一次清零，跨词累计
+SEARCH_FAIL_STREAK_LIMIT = 5   # 搜索接口连续失败达此数（词）-> 提前熔断；成功一次清零
 
 # ---------- 指标权重（正常期；warm-up 期缺增速项按 metrics.py 逐行再归一化） ----------
 # 综合分权重（2026-12-31 增量改造）：有增量数据时四项齐全；无增量时

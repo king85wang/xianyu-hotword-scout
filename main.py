@@ -7,7 +7,7 @@
   python main.py --mock       # 离线回归：读 sample_search.json 走全链路（不出网，
                               #   写 runtime\\mock\\，不污染真实库）
 
-退出码: 0 全部成功 / 1 部分失败 / 2 滑块熔断(已落告警文件) / 3 致命错误
+退出码: 0 全部成功 / 1 部分失败 / 2 熔断(滑块或连续失败，已落告警)或冷却锁拒绝 / 3 致命错误
 """
 import argparse
 import datetime
@@ -27,6 +27,8 @@ def main() -> int:
     ap.add_argument("--score-only", action="store_true", help="跳过采集只算分")
     ap.add_argument("--resume", action="store_true",
                     help="跳过当日已有快照的词（熔断冷却后循环续跑用）")
+    ap.add_argument("--force", action="store_true",
+                    help="越过熔断冷却锁强行采集（账号刚被风控盯上，慎用）")
     args = ap.parse_args()
 
     run_date = datetime.date.today().isoformat()
@@ -37,6 +39,17 @@ def main() -> int:
     db.init_db(conn)
 
     summary, run_status, exit_code = None, "", 0
+
+    if not args.score_only and not args.mock:
+        blocked, remain_h, last = check_cooldown(conn)
+        if blocked and not args.force:
+            print(f"[冷却锁] 上次运行 {last['finished_at']} 熔断（captcha），"
+                  f"冷却 {config.CAPTCHA_COOLDOWN_HOURS} 小时内拒绝采集，"
+                  f"还剩约 {remain_h:.1f} 小时。确认要硬闯加 --force。")
+            return 2
+        if blocked and args.force:
+            print(f"[冷却锁] ⚠ --force 越过冷却锁（上次熔断 {last['finished_at']}，"
+                  f"本应再等约 {remain_h:.1f} 小时），账号风险自担。")
 
     if not args.score_only:
         # 种子锚点词同步（txt 删掉的种子退役）；采集集合 = active + trial（滚雪球词池）
@@ -94,7 +107,8 @@ def main() -> int:
     sb = None
     if config.SNOWBALL_ENABLED and not args.score_only:
         try:
-            sb = snowball.run(conn, fetcher, run_date, out_dir=out_dir if args.mock else None)
+            sb = snowball.run(conn, fetcher, run_date, out_dir=out_dir if args.mock else None,
+                              skip_suggest=bool(summary and summary.captcha))
             print(f"[滚雪球] 词池 种子{sb.pool.get('seed', 0)}+雪球active"
                   f"{sb.pool.get('active', 0)}/{config.ACTIVE_POOL_CAP} "
                   f"+trial{sb.pool.get('trial', 0)}；新进 trial {len(sb.admits)} 词，"
@@ -107,12 +121,24 @@ def main() -> int:
     metrics.write_outputs(conn, scored, zeros, meta, run_date, out_dir,
                           run_status=run_status or "(score-only)",
                           kw_ok=summary.keywords_ok if summary else len(scored),
-                          kw_total=summary.keywords_total if summary else len(scored) + len(zeros),
+                          kw_total=summary.keywords_total if summary else len(scored) + len(zeros) + len(meta.get('uncrawled') or []),
                           items_saved=summary.items_saved if summary else 0,
                           sb=sb)
     print(f"[输出] 榜单 {len(scored)} 词 -> {out_dir / 'hot_keywords.txt'}")
     print(f"[输出] 日报 -> {out_dir / f'report_{run_date}.md'}")
     return exit_code
+
+
+def check_cooldown(conn, now: datetime.datetime | None = None):
+    """熔断冷却锁：最近一次已结束运行是 captcha 且距今 < CAPTCHA_COOLDOWN_HOURS
+    -> (True, 剩余小时, 该运行行)；否则 (False, 0.0, 该运行行或 None)。"""
+    last = db.get_last_finished_run(conn)
+    if last is None or last["status"] != "captcha" or not last["finished_at"]:
+        return False, 0.0, last
+    now = now or datetime.datetime.now()
+    finished = datetime.datetime.fromisoformat(last["finished_at"])
+    remain_h = config.CAPTCHA_COOLDOWN_HOURS - (now - finished).total_seconds() / 3600
+    return (remain_h > 0), max(remain_h, 0.0), last
 
 
 def _write_alert(run_date: str, errors: list[str]) -> None:

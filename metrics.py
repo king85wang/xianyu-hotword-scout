@@ -29,6 +29,7 @@ def _median(vals):
 
 def build_daily_stats(conn, run_date: str) -> None:
     """当日快照聚合进 daily_keyword_stats。空结果词也记一行 0（正常业务态）。"""
+    attempts = db.get_attempt_statuses(conn, run_date)
     for word, kw_id in db.get_crawl_words(conn).items():
         rows = db.get_snapshot_rows(conn, run_date, kw_id)
         all_prices = [r["price"] for r in rows if r["price"] is not None]
@@ -84,6 +85,9 @@ def build_daily_stats(conn, run_date: str) -> None:
             "gone_rate": gone_rate,
             "competition": competition,
             "prev_date": prev_date,
+            # 真零在售 vs 未采：有快照或尝试记录 ok 才算采过；无记录的零行是熔断未采
+            "crawl_status": attempts.get(kw_id) or ("ok" if item_count > 0
+                                                   else "not_crawled"),
         }
         db.upsert_stats(conn, run_date, kw_id, stats)
 
@@ -99,7 +103,10 @@ def compute_scores(conn, run_date: str) -> tuple[list[dict], list[dict], dict]:
     无增量（首期/新词）：存量想要中位数 + 竞争度，按可用权重再归一化。"""
     stat_rows = [dict(r) for r in db.get_stats_rows(conn, run_date)]
     scored = [r for r in stat_rows if r["item_count"] > 0 and r.get("state") != "retired"]  # 退役词历史行不进榜
-    zeros = [r for r in stat_rows if r["item_count"] == 0 and r.get("state") != "retired"]
+    zeros = [r for r in stat_rows if r["item_count"] == 0
+             and r.get("state") != "retired" and r.get("crawl_status") == "ok"]
+    uncrawled = [r for r in stat_rows if r["item_count"] == 0
+                 and r.get("state") != "retired" and r.get("crawl_status") != "ok"]
     for r in scored:   # 老库行可能缺新列值，统一兜底
         for k in ("want_median", "price_bait_rate", "delta_want_per_day",
                   "new_items", "inc_ratio", "new_want_median", "gone_rate",
@@ -140,7 +147,8 @@ def compute_scores(conn, run_date: str) -> tuple[list[dict], list[dict], dict]:
     meta = {"periods": db.get_collected_days(conn),
             "inc_ready": any(r["inc_ratio"] is not None for r in scored),
             "growth_ready": any(r["inc_ratio"] is not None for r in scored),
-            "warmup_day": db.get_collected_days(conn)}
+            "warmup_day": db.get_collected_days(conn),
+            "uncrawled": uncrawled}
     return scored, zeros, meta
 
 
@@ -176,7 +184,7 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
     lines.append("口径：样本在售上限 "
                  f"{config.MAX_PAGES_PER_KEYWORD * 30}（截断样本，非全站供给）；"
                  "新增样本=新进搜索样本的商品，非全站新上架；"
-                 "价格带已剔除 ≤1 元引流价；存量想要为采样中位数。")
+                 f"价格带已剔除 ≤1 元引流价；存量想要为详情抽样前 {config.DETAIL_SAMPLE_SIZE} 条中位数。")
     lines.append("")
 
     if scored:
@@ -222,7 +230,14 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
                     f"（≥{config.ZERO_RESULT_ALERT_DAYS} 天请人工浏览器复核：疑似词冷或被静默风控）"
                     if consecutive >= config.ZERO_RESULT_ALERT_DAYS else "")
             notes.append(note)
-        lines += ["**零在售词**", *[f"- {n}" for n in notes], ""]
+        lines += ["**零在售词**（已采确认）", *[f"- {n}" for n in notes], ""]
+
+    uncrawled = meta.get("uncrawled") or []
+    if uncrawled:
+        label = {"not_crawled": "未采", "failed": "采集失败", "partial": "部分采集"}
+        lines += [f"**未采词**（{len(uncrawled)} 个，熔断/失败未确认在售，不计零在售）",
+                  *[f"- {r['keyword']}: {label.get(r.get('crawl_status'), r.get('crawl_status'))}"
+                    for r in uncrawled], ""]
 
     (out_dir / f"report_{run_date}.md").write_text("\n".join(lines), encoding="utf-8")
 
@@ -273,7 +288,7 @@ def _consecutive_zero_days(conn, keyword_id: int) -> int:
     """最近连续 0 在售天数（含今天）。最近 N 天按日期倒序，数开头的连续 0。"""
     consecutive = 0
     for row in db.get_recent_stats(conn, keyword_id):
-        if row["item_count"] == 0:
+        if row["item_count"] == 0 and row["crawl_status"] == "ok":
             consecutive += 1
         else:
             break

@@ -16,7 +16,9 @@ class CrawlSummary:
     keywords_failed: int = 0
     items_saved: int = 0
     errors: list = field(default_factory=list)   # 每条 "关键词: 错误"
-    captcha: bool = False                        # True = 触发滑块熔断
+    captcha: bool = False                        # True = 触发滑块/连续失败熔断
+    detail_fail_streak: int = 0                  # 详情连续失败计数（跨词，成功清零）
+    search_fail_streak: int = 0                  # 搜索连续失败计数（跨词，成功清零）
     first_raw: str | None = None                 # 第一次成功响应原文（供 sample 落盘）
 
 
@@ -52,15 +54,24 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
     CaptchaError 不在此捕获——让它冒到 crawl_all 触发当日熔断。
     """
     seen, records = set(), []
+    pending_fuse = None                             # 连续失败熔断信息（保住本词数据后再抛）
+    search_failed = False
     for page in range(1, config.MAX_PAGES_PER_KEYWORD + 1):
         r = fetcher.search(word, page)
         if s.first_raw is None and r.raw:
             s.first_raw = r.raw
         if r.error == "EMPTY":
+            s.search_fail_streak = 0
             break                                   # 翻到底，正常结束
         if not r.ok:
+            search_failed = True
             s.errors.append(f"{word}: {r.error}")
+            s.search_fail_streak += 1
+            if s.search_fail_streak >= config.SEARCH_FAIL_STREAK_LIMIT:
+                pending_fuse = (f"搜索接口连续失败 {s.search_fail_streak} 次"
+                                f"（阈值 {config.SEARCH_FAIL_STREAK_LIMIT}），提前熔断")
             break                                   # 部分页成功也保住，整词失败下面判 records
+        s.search_fail_streak = 0
         for it in r.items:
             if it.item_id not in seen:              # 页间去重
                 seen.add(it.item_id)
@@ -71,13 +82,34 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
     # 抽样调详情接口补想要数（2026 搜索列表已不带 want，见 config.DETAIL_SAMPLE_SIZE）。
     # 赋值不设防：成功=真实值，失败=None——搜索列表残留的 wantNum 恒 0 是假值，
     # 绝不能留在均值里（混入会把 want_total 系统性压低约 N_sample/N_total 倍）。
-    for i, rec in enumerate(records[:config.DETAIL_SAMPLE_SIZE]):
-        rec.want_count = fetcher.get_want(rec.item_id)   # CaptchaError 自然上抛触发熔断
-        if i + 1 < min(len(records), config.DETAIL_SAMPLE_SIZE):
-            _nap(fetcher)                                # 详情间限流
+    if pending_fuse is None:                        # 搜索已熔断就不再敲详情接口
+        for i, rec in enumerate(records[:config.DETAIL_SAMPLE_SIZE]):
+            rec.want_count = fetcher.get_want(rec.item_id)   # CaptchaError 自然上抛触发熔断
+            if rec.want_count is None:
+                s.detail_fail_streak += 1
+                if s.detail_fail_streak >= config.DETAIL_FAIL_STREAK_LIMIT:
+                    pending_fuse = (f"详情接口连续失败 {s.detail_fail_streak} 次"
+                                    f"（阈值 {config.DETAIL_FAIL_STREAK_LIMIT}），提前熔断")
+                    break
+            else:
+                s.detail_fail_streak = 0
+            if i + 1 < min(len(records), config.DETAIL_SAMPLE_SIZE):
+                _nap(fetcher)                                # 详情间限流
     for rec in records[config.DETAIL_SAMPLE_SIZE:]:      # 详情未覆盖的记录同样置 None：
         rec.want_count = None                            # want_total 只由真实采样均值 x 在售数构成
+    if pending_fuse is not None:                    # 熔断词未采详情的采样位也置 None 防假值
+        for rec in records:
+            if not hasattr(rec, "want_count"):
+                rec.want_count = None
 
-    if not records and s.errors and s.errors[-1].startswith(f"{word}:"):
+    if not records and search_failed:
+        db.mark_attempt(conn, run_date, kw_id, "failed")
+        if pending_fuse is not None:
+            raise CaptchaError(pending_fuse)
         return None                                 # 一页都没成
-    return db.replace_snapshots(conn, run_date, kw_id, records)
+    n = db.replace_snapshots(conn, run_date, kw_id, records)
+    db.mark_attempt(conn, run_date, kw_id,
+                    "partial" if (pending_fuse or search_failed) else "ok")
+    if pending_fuse is not None:
+        raise CaptchaError(pending_fuse)            # 数据已保住，再熔断收工
+    return n

@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS daily_keyword_stats (
     gone_rate        REAL,                    -- 消失率 = 上期样本本期不在的占比
     competition      REAL,                    -- 竞争度 0~1 = (卖家集中度+重复标题率)/2
     prev_date        TEXT,                    -- 增量基期日期（无基期为 NULL）
+    crawl_status     TEXT,                    -- ok/partial/failed/not_crawled：区分真零在售与熔断未采
     PRIMARY KEY (crawl_date, keyword_id)
 );
 
@@ -76,6 +77,16 @@ CREATE TABLE IF NOT EXISTS crawl_runs (
     keywords_failed INTEGER NOT NULL DEFAULT 0,
     items_saved     INTEGER NOT NULL DEFAULT 0,
     error_summary   TEXT                      -- 每条一行："关键词: 错误描述"
+);
+
+-- 每日每词采集尝试记录：报告区分「真零在售」与「熔断/失败未采」靠它
+-- status: ok（采完，含真空结果）/ partial（部分页或详情熔断，已保住数据）/ failed（整词失败）
+CREATE TABLE IF NOT EXISTS crawl_attempts (
+    crawl_date   TEXT NOT NULL,
+    keyword_id   INTEGER NOT NULL,
+    status       TEXT NOT NULL,
+    attempted_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (crawl_date, keyword_id)
 );
 """
 
@@ -103,7 +114,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
                      ("delta_want_per_day", "REAL"), ("new_items", "INTEGER"),
                      ("inc_ratio", "REAL"), ("new_want_median", "REAL"),
                      ("gone_rate", "REAL"), ("competition", "REAL"),
-                     ("prev_date", "TEXT")):
+                     ("prev_date", "TEXT"), ("crawl_status", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE daily_keyword_stats ADD COLUMN {col} {ddl}")
     # 滚雪球词池（PLAN #7）：老库 keywords 全是种子词，默认值即正确语义
@@ -247,6 +258,29 @@ def finish_run(conn: sqlite3.Connection, run_id: int, status: str,
     conn.commit()
 
 
+def get_last_finished_run(conn: sqlite3.Connection):
+    """最近一次已结束运行（冷却锁用）。无则 None。"""
+    return conn.execute(
+        "SELECT * FROM crawl_runs WHERE finished_at IS NOT NULL "
+        "ORDER BY run_id DESC LIMIT 1").fetchone()
+
+
+def mark_attempt(conn: sqlite3.Connection, run_date: str, keyword_id: int,
+                 status: str) -> None:
+    """记当日该词采集尝试状态（ok/partial/failed）。同日重跑覆盖为最新状态。"""
+    conn.execute(
+        "INSERT OR REPLACE INTO crawl_attempts(crawl_date, keyword_id, status) "
+        "VALUES(?,?,?)", (run_date, keyword_id, status))
+    conn.commit()
+
+
+def get_attempt_statuses(conn: sqlite3.Connection, run_date: str) -> dict[int, str]:
+    """当日全部采集尝试 {keyword_id: status}。"""
+    return {r["keyword_id"]: r["status"] for r in conn.execute(
+        "SELECT keyword_id, status FROM crawl_attempts WHERE crawl_date=?",
+        (run_date,))}
+
+
 def replace_snapshots(conn: sqlite3.Connection, run_date: str, keyword_id: int,
                       items: list) -> int:
     """当日该词快照整体替换（先删后插，单事务）。
@@ -288,15 +322,16 @@ def upsert_stats(conn: sqlite3.Connection, run_date: str, keyword_id: int,
         "(crawl_date, keyword_id, item_count, want_total, seller_count, "
         " price_p25, price_p50, price_p75, want_sampled_n, want_sampled_avg, "
         " want_median, price_bait_rate, delta_want_per_day, new_items, inc_ratio, "
-        " new_want_median, gone_rate, competition, prev_date) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " new_want_median, gone_rate, competition, prev_date, crawl_status) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run_date, keyword_id, stats["item_count"], stats["want_total"],
          stats["seller_count"], stats["price_p25"], stats["price_p50"],
          stats["price_p75"], stats["want_sampled_n"], stats["want_sampled_avg"],
          stats.get("want_median"), stats.get("price_bait_rate"),
          stats.get("delta_want_per_day"), stats.get("new_items"),
          stats.get("inc_ratio"), stats.get("new_want_median"),
-         stats.get("gone_rate"), stats.get("competition"), stats.get("prev_date")),
+         stats.get("gone_rate"), stats.get("competition"), stats.get("prev_date"),
+         stats.get("crawl_status")),
     )
     conn.commit()
 
@@ -349,7 +384,7 @@ def get_first_collected_date(conn: sqlite3.Connection) -> str | None:
 def get_recent_stats(conn: sqlite3.Connection, keyword_id: int, days: int = 7) -> list:
     """某词最近 N 天聚合行（含今天），按日期倒序——算连续 0 在售/连续弱势天数用"""
     return conn.execute(
-        "SELECT crawl_date, item_count, want_total FROM daily_keyword_stats "
+        "SELECT crawl_date, item_count, want_total, crawl_status FROM daily_keyword_stats "
         "WHERE keyword_id=? ORDER BY crawl_date DESC LIMIT ?",
         (keyword_id, days),
     ).fetchall()

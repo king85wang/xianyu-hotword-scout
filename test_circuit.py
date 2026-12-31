@@ -37,10 +37,14 @@ def test_cooldown():
     now = dt.datetime.now()
     add_run(conn, "captcha", (now - dt.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
     blocked, remain, _ = main_mod.check_cooldown(conn, now=now)
-    assert blocked and 4.9 < remain < 5.1, (blocked, remain)  # 1 小时前熔断，还剩约 5h
+    assert blocked and 22.9 < remain < 23.1, (blocked, remain)  # 24h 冷却，1h 前熔断剩约 23h
     conn2 = fresh_conn()
     add_run(conn2, "captcha", (now - dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S"))
-    assert main_mod.check_cooldown(conn2, now=now)[0] is False  # 超 6h 解锁
+    assert main_mod.check_cooldown(conn2, now=now)[0] is True   # 7h 仍在 24h 冷却内
+    conn2b = fresh_conn()
+    add_run(conn2b, "captcha", (now - dt.timedelta(hours=25)).strftime("%Y-%m-%d %H:%M:%S"))
+    assert main_mod.check_cooldown(conn2b, now=now)[0] is False  # 超 24h 解锁
+    assert main_mod.probe_required(conn2b) is True               # 解锁后须探针
     conn3 = fresh_conn()
     add_run(conn3, "success", now.strftime("%Y-%m-%d %H:%M:%S"))
     assert main_mod.check_cooldown(conn3, now=now)[0] is False  # 非熔断不锁

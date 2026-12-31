@@ -268,8 +268,8 @@ def suggest_candidates(conn, fetcher: BaseFetcher, run_date: str
             return out, f"{type(e).__name__}: {e}"
         out.extend(Candidate(word=w, source="suggest", score=1.0, tier=3)
                    for w in (norm_word(x) for x in words) if w)
-        if i + 1 < len(top_words) and fetcher.rate_limited:
-            time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))   # 真实抓取限流；Mock 免等
+        # 节流/预算统一在传输层闸门（guard.RequestGate），此处不再 sleep；
+        # 预算达顶时 suggest 抛 BudgetExceeded，被上面 except 收为降级原因。
     return out, ""
 
 

@@ -23,6 +23,7 @@ except ImportError:
 
 import config
 import goofish_sign
+from guard import BudgetExceeded, RequestGate  # noqa: F401  (BudgetExceeded 供上层捕获)
 import parser as parser_mod
 
 # 官方错误码里 EXPIRED 拼成了 EXOIRED，两种都匹配
@@ -42,9 +43,15 @@ class FetchResult:
 
 
 class BaseFetcher(abc.ABC):
-    # 请求间限流开关：真实抓取必须限流（风控红线），离线 Mock 置 False 免空等
-    # （crawler/snowball 的所有 sleep 都先看这个标志）
+    # 请求间限流开关：真实抓取必须限流（风控红线），离线 Mock 置 False 免空等。
+    # 2027-01-01 起节流+预算统一在传输层闸门 guard.RequestGate（fetcher 层），
+    # crawler/funnel/snowball 不再各自 sleep。
     rate_limited: bool = True
+    gate: RequestGate | None = None   # 统一闸门；None=不计数不限流（离线 Mock）
+
+    def _acquire(self, kind: str) -> None:
+        if self.gate is not None:
+            self.gate.acquire(kind)   # 预算达顶抛 BudgetExceeded
 
     @abc.abstractmethod
     def search(self, keyword: str, page: int,
@@ -60,7 +67,10 @@ class BaseFetcher(abc.ABC):
 
 
 class HttpFetcher(BaseFetcher):
-    def __init__(self, cookie_path: Path):
+    def __init__(self, cookie_path: Path, gate: RequestGate | None = None):
+        # 未传闸门也建默认闸门（单轮/单日顶+分档节流），单独跑 fetcher.py 不裸奔；
+        # main 传 DB 落盘版闸门（单日跨轮累计+恢复阶梯上限）。
+        self.gate = gate if gate is not None else RequestGate()
         if _HAVE_CF:
             self.session = cf_requests.Session(impersonate=config.IMPERSONATE)
         else:
@@ -85,7 +95,7 @@ class HttpFetcher(BaseFetcher):
         for attempt in range(token_attempts):
             resp, err = self._mtop_request("mtop.taobao.idlemtopsearch.pc.search",
                                            config.SEARCH_API_URL, data_str,
-                                           "a21ybx.search.0.0")
+                                           "a21ybx.search.0.0", kind="search")
             if err == "NETWORK":
                 return FetchResult(False, error="NETWORK")
             raw = resp.text
@@ -97,8 +107,7 @@ class HttpFetcher(BaseFetcher):
 
             if any(e in ret for e in _TOKEN_ERRORS):
                 if attempt + 1 < token_attempts:
-                    time.sleep(1)
-                    continue   # session 已收下 Set-Cookie 新 _m_h5_tk，下轮用新 token 重算签名
+                    continue   # session 已收下 Set-Cookie 新 _m_h5_tk；重试过闸门节流
                 return FetchResult(False, error="TOKEN_FAILED", raw=raw[:2000])
 
             if ("FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in raw.lower()
@@ -131,7 +140,7 @@ class HttpFetcher(BaseFetcher):
         for attempt in range(token_attempts):
             resp, err = self._mtop_request("mtop.taobao.idle.pc.detail",
                                            config.DETAIL_API_URL, data_str,
-                                           "a21ybx.item.detail.0.0")
+                                           "a21ybx.item.detail.0.0", kind="detail")
             if err == "NETWORK":
                 return None
             try:
@@ -141,8 +150,7 @@ class HttpFetcher(BaseFetcher):
             ret = ";".join(body.get("ret") or [])
             if any(e in ret for e in _TOKEN_ERRORS):
                 if attempt + 1 < token_attempts:
-                    time.sleep(1)
-                    continue
+                    continue   # token 重试同样过闸门（计数+节流）
                 return None
             if "FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in resp.text.lower() \
                     or "deny_h5" in resp.text.lower():
@@ -168,7 +176,7 @@ class HttpFetcher(BaseFetcher):
         for attempt in range(token_attempts):
             resp, err = self._mtop_request("mtop.taobao.idlemtopsearch.pc.search.suggest",
                                            config.SUGGEST_API_URL, data_str,
-                                           "a21ybx.search.0.0")
+                                           "a21ybx.search.0.0", kind="suggest")
             if err == "NETWORK":
                 return []
             try:
@@ -178,8 +186,7 @@ class HttpFetcher(BaseFetcher):
             ret = ";".join(body.get("ret") or [])
             if any(e in ret for e in _TOKEN_ERRORS):
                 if attempt + 1 < token_attempts:
-                    time.sleep(1)
-                    continue
+                    continue   # token 重试同样过闸门（计数+节流）
                 return []
             if "FAIL_SYS_USER_VALIDATE" in ret or "rgv587" in resp.text.lower() \
                     or "deny_h5" in resp.text.lower():
@@ -194,9 +201,14 @@ class HttpFetcher(BaseFetcher):
                     if isinstance(it, dict) and it.get("suggest")]
         return []
 
-    def _mtop_request(self, api: str, url: str, data_str: str, spm_cnt: str):
-        """发一次签名 mtop 请求（搜索/详情共用）。网络错误重试 NETWORK_RETRY 次。"""
+    def _mtop_request(self, api: str, url: str, data_str: str, spm_cnt: str,
+                      kind: str = "search"):
+        """发一次签名 mtop 请求（搜索/详情/联想共用）。网络错误重试 NETWORK_RETRY 次。
+
+        每一次实际 HTTP 调用（含 token 重试、网络重试）先过统一闸门：
+        预算计数 + 分档节流。预算达顶抛 BudgetExceeded（优雅收工信号）。"""
         for i in range(config.NETWORK_RETRY + 1):
+            self._acquire(kind)
             t = str(int(time.time() * 1000))
             sign = goofish_sign.generate_sign(t, self._token(), data_str)
             params = {
@@ -214,7 +226,7 @@ class HttpFetcher(BaseFetcher):
             except Exception:   # requests.RequestException 与 curl_cffi.RequestsError 一起兜住
                 if i >= config.NETWORK_RETRY:
                     return None, "NETWORK"
-                time.sleep(config.NETWORK_RETRY_WAIT)
+                # 重试间隔由闸门分档节流保证（远大于旧 NETWORK_RETRY_WAIT）
         return None, "NETWORK"
 
     def _token(self) -> str:
@@ -251,15 +263,18 @@ class MockFetcher(BaseFetcher):
 
     def search(self, keyword: str, page: int,
                sort_field: str = "", sort_value: str = "") -> FetchResult:
+        self._acquire("search")
         if page > 1:
             return FetchResult(True, items=[], error="EMPTY")
         parsed = parser_mod.parse_search_response(self._body)
         return FetchResult(True, items=parsed.items)
 
     def get_want(self, item_id: str) -> int | None:
+        self._acquire("detail")
         return 100   # 固定值：回归只验证链路，不验证数值
 
     def suggest(self, keyword: str) -> list[str]:
+        self._acquire("suggest")
         return ["剪辑教程合集", "剪辑素材包"]   # 固定联想词：离线走通源②链路
 
 

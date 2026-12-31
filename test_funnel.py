@@ -76,11 +76,18 @@ def test_probe_isolation():
 
 
 def test_budget():
-    assert funnel.estimate_requests(200, 30) == 670
-    assert funnel.plan_deep_n(200) == 22          # 400+22*9=598<=600
-    assert funnel.estimate_requests(200, funnel.plan_deep_n(200)) <= 600
-    assert funnel.plan_deep_n(83) == 30           # 166+270=436 预算内全深挖
-    assert funnel.plan_deep_n(310) == 0           # 广扫本身超预算不深挖
+    # 2027-01-01：实际顶 = 漏斗600/单轮150 取小 = 150，分片轮采
+    assert funnel.effective_budget() == 150
+    assert funnel.effective_budget(50) == 50       # 单日剩余更小取小
+    shard, deep, est = funnel.plan_funnel(203)
+    assert (shard, deep) == (45, 6) and est == 144, (shard, deep, est)
+    assert funnel.plan_funnel(83)[:2] == (45, 6)   # 83 词两轮覆盖
+    assert funnel.plan_funnel(7)[:2] == (7, 7)     # 小词池全扫全深挖
+    assert funnel.plan_funnel(203, budget=10)[2] <= 10  # 恢复阶梯小预算不超顶
+    # 游标轮换：从上轮最后词之后开始
+    words = {f"词{i}": i for i in range(5)}
+    assert list(funnel.rotate_from_cursor(words, "词2")) == ["词3", "词4", "词0", "词1", "词2"]
+    assert list(funnel.rotate_from_cursor(words, None)) == list(words)
     print("budget OK")
 
 

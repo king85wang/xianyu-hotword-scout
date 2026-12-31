@@ -81,9 +81,23 @@ NETWORK_RETRY = 2            # 网络错误重试次数
 NETWORK_RETRY_WAIT = 5       # 网络重试间隔（秒）
 TOKEN_RETRY = 1              # token 错误重试次数（Set-Cookie 新值重算签名再试一次）
 
-# ---------- 风控熔断补强（2026-12-31） ----------
-CAPTCHA_COOLDOWN_HOURS = 6   # 熔断冷却锁：上次运行 captcha 后 N 小时内拒绝再采
-                             # （12-23 一天撞 7 次熔断的教训）；main.py --force 可越过
+# ---------- 风控熔断补强（2026-12-31） + 风控四条（2027-01-01） ----------
+# 教训：595 请求/58 分钟撞 RGV587，6h 冷却后 6 词再撞——问题在累计量+
+# 账号/IP 已被标记，不在间隔。六个本地闲鱼项目审计结论：单次量极小、
+# 撞了停号、单号等自然消退给 24h（ai-goofish-monitor FailureGuard）。
+CAPTCHA_COOLDOWN_HOURS = 24  # 熔断冷却锁：captcha 后 N 小时内拒绝再采（6->24，
+                             # 6h 已实测不够）；状态落盘 guard_state，重启不解除；
+                             # main.py --force 可越过（打印警告）
+COOLDOWN_MAX_HOURS = 72      # 探针/恢复期再熔断冷却递增 24->48->72 封顶
+RECOVERY_DAILY_CAPS = (10, 25, 50)  # 探针成功后阶梯爬坡：首日/次日/第三日
+                             # 单日请求上限（含探针本身），第四日起恢复正常单日顶
+REQUEST_BUDGET_PER_RUN = 150  # 单轮请求硬顶（搜索/详情/联想/token 与网络重试全算）
+REQUEST_BUDGET_PER_DAY = 300  # 单日请求硬顶（跨轮累计，落盘 request_daily）
+# 传输层统一节流：按类型分档宽抖动、start-to-start 计时（guard.RequestGate）。
+# 搜索/联想 25-40s、详情 12-20s；单轮 150 请求约 1-1.5 小时（见 README）。
+THROTTLE_INTERVALS = {"search": (25.0, 40.0), "suggest": (25.0, 40.0),
+                      "detail": (12.0, 20.0)}
+DETAIL_CACHE_DAYS = 3        # 详情跨天缓存：近 N 天拉过的商品跳过详情请求用缓存 want
 DETAIL_FAIL_STREAK_LIMIT = 10  # 详情接口连续失败达此数 -> 提前熔断（软封禁信号，
                                # 不把剩余词的详情请求全烧完）；成功一次清零，跨词累计
 SEARCH_FAIL_STREAK_LIMIT = 5   # 搜索接口连续失败达此数（词）-> 提前熔断；成功一次清零
@@ -169,9 +183,11 @@ FEEDBACK_MAX_AGE_DAYS = 60           # 只看发布距今 N 天内的自家品�
 # ---------- 漏斗模式（2026-12-31：广扫发现品类 + 深挖验证供需） ----------
 # 广扫：全词池（种子+trial+探针）只调搜索第1页+联想（2请求/词，零详情）；
 # 深挖：广扫分前 FUNNEL_DEEP_N 词补第2页+详情采样（1+DETAIL_SAMPLE_SIZE 请求/词）。
-# 请求预算硬顶：预估超限自动砍深挖数（200词广扫400 + 深挖22x9=598 <= 600）。
+# 请求预算：漏斗预算顶与单轮/单日硬顶取小（2027-01-01 起单轮 150 生效，
+# 203 词广扫 406 超顶 -> 分片轮采：每轮广扫约 45 词+深挖约 6 词，
+# 游标落盘轮换，多轮覆盖全池；见 funnel.plan_funnel）。
 FUNNEL_DEEP_N = 30
-FUNNEL_REQUEST_BUDGET = 600
+FUNNEL_REQUEST_BUDGET = 600   # 漏斗自身预算顶（与单轮/单日顶取小后才是实际顶）
 # 最新发布排序供给增量（预留，默认关）：sortField/sortValue 的真实参数值未经实测
 # 确认（冷却期不联网验证），开启前须在浏览器 DevTools 抓一次「最新发布」排序的
 # 搜索请求核对参数，填入下面两项再置 True。切勿猜值默认开启。

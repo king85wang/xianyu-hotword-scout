@@ -169,7 +169,7 @@ def compute_scores(conn, run_date: str) -> tuple[list[dict], list[dict], dict]:
 def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
                   run_date: str, out_dir: Path,
                   run_status: str = "", kw_ok: int = 0, kw_total: int = 0,
-                  items_saved: int = 0, sb=None) -> None:
+                  items_saved: int = 0, sb=None, guard_note: str | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) 机器消费：active 词复合分 Top-M（滚雪球出词侧改造：trial 不出品，转正才进榜；
@@ -193,10 +193,13 @@ def write_outputs(conn, scored: list[dict], zeros: list[dict], meta: dict,
     lines.append(f"已积累 {meta.get('periods', 0)} 期采集数据；"
                  + ("增量指标已启用（基期见各行备注）" if meta.get("inc_ready")
                     else "尚无增量基期，综合分按存量降级口径"))
+    if guard_note:
+        lines.append(f"风控/预算：{guard_note}")
     lines.append("口径：样本在售上限 "
                  f"{config.MAX_PAGES_PER_KEYWORD * 30}（截断样本，非全站供给）；"
                  "新增样本=新进搜索样本的商品，非全站新上架；"
-                 f"价格带已剔除 ≤1 元引流价；存量想要为详情抽样前 {config.DETAIL_SAMPLE_SIZE} 条中位数。")
+                 f"价格带已剔除 ≤1 元引流价；存量想要为详情抽样前 {config.DETAIL_SAMPLE_SIZE} 条中位数"
+                 f"（近 {config.DETAIL_CACHE_DAYS} 天详情缓存命中者用缓存值，命中率见上）。")
     lines.append("")
 
     if scored:

@@ -83,6 +83,26 @@ CREATE TABLE IF NOT EXISTS crawl_runs (
 
 -- 每日每词采集尝试记录：报告区分「真零在售」与「熔断/失败未采」靠它
 -- status: ok（采完，含真空结果）/ partial（部分页或详情熔断，已保住数据）/ failed（整词失败）
+-- 风控状态键值表（2027-01-01）：冷却到期/连续熔断/探针待验/恢复阶梯/漏斗游标
+-- 落盘持久化，进程重启不解除冷却（纯内存冷却重启清零是反模式，见 Ydisks 审计）
+CREATE TABLE IF NOT EXISTS guard_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+-- 单日请求计数（跨轮累计，预算硬顶用）：date 为实际自然日
+CREATE TABLE IF NOT EXISTS request_daily (
+    req_date TEXT PRIMARY KEY,
+    count    INTEGER NOT NULL DEFAULT 0
+);
+
+-- 详情想要数跨天缓存：近 DETAIL_CACHE_DAYS 天拉过的商品跳过详情请求
+CREATE TABLE IF NOT EXISTS detail_cache (
+    item_id      TEXT PRIMARY KEY,
+    want_count   INTEGER NOT NULL,
+    fetched_date TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS crawl_attempts (
     crawl_date   TEXT NOT NULL,
     keyword_id   INTEGER NOT NULL,
@@ -103,7 +123,22 @@ def get_conn(db_path: Path) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
     _migrate(conn)
+    _backfill_detail_cache(conn)
     conn.commit()
+
+
+def _backfill_detail_cache(conn: sqlite3.Connection) -> None:
+    """老快照回填详情缓存：每商品取最近一期非空 want（已有更新缓存不覆盖）。"""
+    conn.execute(
+        "INSERT INTO detail_cache(item_id, want_count, fetched_date) "
+        "SELECT s.item_id, s.want_count, s.crawl_date FROM item_snapshots s "
+        "JOIN (SELECT item_id, MAX(crawl_date) AS d FROM item_snapshots "
+        "      WHERE want_count IS NOT NULL GROUP BY item_id) m "
+        "  ON m.item_id = s.item_id AND m.d = s.crawl_date "
+        "WHERE s.want_count IS NOT NULL "
+        "ON CONFLICT(item_id) DO UPDATE SET want_count=excluded.want_count, "
+        "  fetched_date=excluded.fetched_date "
+        "WHERE excluded.fetched_date > detail_cache.fetched_date")
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -461,6 +496,55 @@ def get_item_wants(conn: sqlite3.Connection, item_id: str) -> list[tuple]:
         "WHERE item_id=? ORDER BY crawl_date DESC",
         (item_id,),
     ).fetchall()
+
+
+# ---------- 风控状态 / 请求计数 / 详情缓存（2027-01-01） ----------
+
+def get_guard(conn: sqlite3.Connection, key: str, default=None):
+    row = conn.execute("SELECT value FROM guard_state WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_guard(conn: sqlite3.Connection, key: str, value) -> None:
+    if value is None:
+        conn.execute("DELETE FROM guard_state WHERE key=?", (key,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO guard_state(key, value) VALUES(?,?)",
+                     (key, str(value)))
+    conn.commit()
+
+
+def get_request_count(conn: sqlite3.Connection, req_date: str) -> int:
+    row = conn.execute("SELECT count FROM request_daily WHERE req_date=?",
+                       (req_date,)).fetchone()
+    return row["count"] if row else 0
+
+
+def bump_request_count(conn: sqlite3.Connection, req_date: str) -> int:
+    conn.execute(
+        "INSERT INTO request_daily(req_date, count) VALUES(?,1) "
+        "ON CONFLICT(req_date) DO UPDATE SET count=count+1", (req_date,))
+    conn.commit()
+    return get_request_count(conn, req_date)
+
+
+def get_detail_cache(conn: sqlite3.Connection, item_id: str, run_date: str,
+                     max_age_days: int):
+    """近 max_age_days 天（含 run_date 当天往前推）缓存 want；无/过期返回 None。
+    注意 want=0 是合法缓存值，调用方用 `is not None` 判命中。"""
+    row = conn.execute(
+        "SELECT want_count FROM detail_cache WHERE item_id=? "
+        "AND fetched_date >= date(?, ?)",
+        (item_id, run_date, f"-{max_age_days - 1} day")).fetchone()
+    return row["want_count"] if row else None
+
+
+def put_detail_cache(conn: sqlite3.Connection, item_id: str, want_count: int,
+                     fetched_date: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO detail_cache(item_id, want_count, fetched_date) "
+        "VALUES(?,?,?)", (item_id, want_count, fetched_date))
+    conn.commit()
 
 
 def _now() -> str:

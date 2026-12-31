@@ -6,7 +6,9 @@
 - 广扫：全词池（种子+trial+探针约200词）只调搜索第1页+联想，2 请求/词，
   零详情；用已有字段算广扫分（供给/价格/引流价/标题命中/新鲜度/卖家分散）。
 - 深挖：广扫分前 N 词补第2页+详情采样8，完整增量指标照旧（metrics 层不动）。
-- 预算硬顶 FUNNEL_REQUEST_BUDGET：预估超限自动砍深挖数。
+- 预算：漏斗顶/单轮顶/单日顶取小（默认实际顶 150）。203 词广扫 406 超顶
+  -> 分片轮采：每轮广扫约六成预算的词（约45词）+ 深挖约6词，游标
+  （guard_state.funnel_cursor）落盘轮换，多轮覆盖全池，深挖只在本片内选。
 - 熔断纪律与普通模式一致：广扫熔断整轮停（不进深挖），连败阈值同样生效，
   冷却锁在 main 层拦截（漏斗不绕过）。
 联想新词落 runtime/funnel_suggest_candidates.txt 供人工/滚雪球复核，
@@ -21,7 +23,8 @@ from pathlib import Path
 
 import config
 import db
-from crawler import CrawlSummary, _nap
+from crawler import CrawlSummary, _nap, get_want_cached
+from guard import BudgetExceeded
 from fetcher import BaseFetcher, CaptchaError
 
 
@@ -40,11 +43,44 @@ def estimate_requests(broad_n: int, deep_n: int) -> int:
     return broad_n * 2 + deep_n * (1 + config.DETAIL_SAMPLE_SIZE)
 
 
-def plan_deep_n(broad_n: int) -> int:
-    """预算内能深挖几词：min(FUNNEL_DEEP_N, 预算剩余/每词深挖请求)。"""
+def effective_budget(budget: int | None = None) -> int:
+    """漏斗实际预算顶 = 漏斗顶/单轮顶/调用方传入（单日剩余等）取小。"""
+    caps = [config.FUNNEL_REQUEST_BUDGET, config.REQUEST_BUDGET_PER_RUN]
+    if budget is not None:
+        caps.append(budget)
+    return max(0, min(caps))
+
+
+def plan_funnel(broad_n: int, budget: int | None = None) -> tuple[int, int, int]:
+    """分片计划 -> (本轮广扫词数, 深挖词数, 预估请求)。
+
+    全池广扫装得下（broad_n*2 <= 预算六成）就全扫、余量深挖；装不下时
+    广扫占六成预算、深挖占四成（150 顶：广扫45词90请求+深挖6词54=144），
+    靠游标轮换多轮覆盖全池。详情缓存命中时实际请求低于预估。"""
+    budget = effective_budget(budget)
     per_deep = 1 + config.DETAIL_SAMPLE_SIZE
-    afford = (config.FUNNEL_REQUEST_BUDGET - broad_n * 2) // per_deep
-    return max(0, min(config.FUNNEL_DEEP_N, broad_n, afford))
+    broad_cap_words = max(1, int(budget * 0.6) // 2) if budget else 0
+    shard_n = min(broad_n, broad_cap_words)
+    deep_n = max(0, min(config.FUNNEL_DEEP_N, shard_n,
+                        (budget - shard_n * 2) // per_deep))
+    return shard_n, deep_n, estimate_requests(shard_n, deep_n)
+
+
+def plan_deep_n(broad_n: int) -> int:
+    """兼容旧接口：分片计划的深挖数。"""
+    return plan_funnel(broad_n)[1]
+
+
+def rotate_from_cursor(keywords: dict[str, int], cursor: str | None) -> dict[str, int]:
+    """按游标（上轮最后广扫词）轮换词序：下一片从游标后一词开始，绕回开头。"""
+    items = list(keywords.items())
+    if not cursor:
+        return dict(items)
+    idx = [w for w, _ in items]
+    if cursor not in idx:
+        return dict(items)
+    i = idx.index(cursor) + 1
+    return dict(items[i:] + items[:i])
 
 
 def parse_publish_age_days(raw, run_date: str) -> float | None:
@@ -123,42 +159,64 @@ def broad_score(word: str, records, run_date: str) -> float:
 
 
 def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
-                 run_date: str, out_dir: Path | None = None) -> FunnelSummary:
-    """漏斗采集。广扫熔断整轮停；深挖熔断保住已深挖数据。"""
-    s = FunnelSummary(keywords_total=len(keywords), broad_total=len(keywords))
-    deep_n = plan_deep_n(len(keywords))
-    s.est_requests = estimate_requests(len(keywords), deep_n)
-    print(f"[漏斗] 广扫 {len(keywords)} 词 x2 + 深挖 {deep_n} 词 "
-          f"x{1 + config.DETAIL_SAMPLE_SIZE}，预估 {s.est_requests} 请求"
-          f"（预算上限 {config.FUNNEL_REQUEST_BUDGET}）")
+                 run_date: str, out_dir: Path | None = None,
+                 budget: int | None = None) -> FunnelSummary:
+    """漏斗采集（分片轮采）。广扫熔断整轮停；预算达顶优雅收工；
+    深挖熔断/预算保住已深挖数据。游标落盘：下轮从本片之后继续。"""
+    budget = effective_budget(budget)
+    shard_n, deep_n, est = plan_funnel(len(keywords), budget)
+    ordered = rotate_from_cursor(keywords, db.get_guard(conn, "funnel_cursor"))
+    shard = dict(list(ordered.items())[:shard_n])
+    s = FunnelSummary(keywords_total=len(keywords), broad_total=len(shard))
+    s.est_requests = est
+    print(f"[漏斗] 词池 {len(keywords)} 词，本轮分片广扫 {shard_n} 词 x2 + "
+          f"深挖 {deep_n} 词 x{1 + config.DETAIL_SAMPLE_SIZE}，预估 {est} 请求"
+          f"（实际预算顶 {budget} = 漏斗顶{config.FUNNEL_REQUEST_BUDGET}/"
+          f"单轮顶{config.REQUEST_BUDGET_PER_RUN}/单日剩余 取小；"
+          f"全池覆盖约需 {-(-len(keywords) // max(shard_n, 1))} 轮）")
 
-    # ---------- 广扫 ----------
+    # ---------- 广扫（本片） ----------
     broad_records: dict[str, list] = {}
     suggest_counter: collections.Counter = collections.Counter()
     suggest_src: dict[str, set] = collections.defaultdict(set)
-    for word, kw_id in keywords.items():
+    last_done = None
+    for word, kw_id in shard.items():
         try:
             records = _broad_one(conn, fetcher, word, kw_id, run_date, s)
-            _nap(fetcher)
+            last_done = word
             try:
                 for w in fetcher.suggest(word):
                     suggest_counter[w] += 1
                     suggest_src[w].add(word)
-            except CaptchaError:
+            except (CaptchaError, BudgetExceeded):
                 raise
             except Exception:
                 pass                                    # 联想失败不毁广扫
-            _nap(fetcher)
         except CaptchaError as e:
             s.captcha = True
             s.errors.append(str(e))
+            if last_done:
+                db.set_guard(conn, "funnel_cursor", last_done)
+            s.keywords_ok = s.broad_ok
+            s.items_saved = sum(len(v) for v in broad_records.values())
             _finish_suggest(s, suggest_counter, suggest_src, keywords, out_dir)
             return s                                    # 广扫熔断：不进深挖
+        except BudgetExceeded as e:
+            s.budget_exhausted = True
+            s.errors.append(f"[预算收工] {e}")
+            if last_done:
+                db.set_guard(conn, "funnel_cursor", last_done)
+            s.keywords_ok = s.broad_ok
+            s.items_saved = sum(len(v) for v in broad_records.values())
+            _finish_suggest(s, suggest_counter, suggest_src, keywords, out_dir)
+            return s                                    # 预算收工：不进深挖
         if records is None:
             s.keywords_failed += 1
         else:
             s.broad_ok += 1
             broad_records[word] = records
+    if last_done:
+        db.set_guard(conn, "funnel_cursor", last_done)
     s.keywords_ok = s.broad_ok
     s.items_saved = sum(len(v) for v in broad_records.values())
     _finish_suggest(s, suggest_counter, suggest_src, keywords, out_dir)
@@ -167,9 +225,9 @@ def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
                       for w, recs in broad_records.items() if recs),
                      key=lambda x: x[1], reverse=True)
     s.broad_ranking = ranking
-    print("[漏斗] 广扫前10: " + "、".join(f"{w}({sc:.2f})" for w, sc in ranking[:10]))
+    print("[漏斗] 本片广扫前10: " + "、".join(f"{w}({sc:.2f})" for w, sc in ranking[:10]))
 
-    # ---------- 深挖 ----------
+    # ---------- 深挖（本片内选） ----------
     for word, _score in ranking[:deep_n]:
         kw_id = keywords[word]
         try:
@@ -179,9 +237,12 @@ def crawl_funnel(conn, fetcher: BaseFetcher, keywords: dict[str, int],
             s.captcha = True
             s.errors.append(str(e))
             break
+        except BudgetExceeded as e:
+            s.budget_exhausted = True
+            s.errors.append(f"[预算收工] {e}")
+            break
         s.deep_words.append(word)
         s.items_saved += added
-        _nap(fetcher)
     print(f"[漏斗] 深挖完成 {len(s.deep_words)}/{deep_n} 词")
     return s
 
@@ -228,7 +289,12 @@ def _deep_one(conn, fetcher, word, kw_id, run_date, s, records) -> int:
     seen = {r.item_id for r in records}
     added = 0
     pending_fuse = None
-    r = fetcher.search(word, 2)
+    try:
+        r = fetcher.search(word, 2)
+    except BudgetExceeded:
+        db.replace_snapshots(conn, run_date, kw_id, records)
+        db.mark_attempt(conn, run_date, kw_id, "partial")
+        raise
     if r.ok and r.error != "EMPTY":
         s.search_fail_streak = 0
         for it in r.items:
@@ -247,8 +313,9 @@ def _deep_one(conn, fetcher, word, kw_id, run_date, s, records) -> int:
     if pending_fuse is None:
         for i, rec in enumerate(records[:config.DETAIL_SAMPLE_SIZE]):
             try:
-                rec.want_count = fetcher.get_want(rec.item_id)
-            except CaptchaError:
+                rec.want_count = get_want_cached(conn, fetcher, rec.item_id,
+                                                 run_date, s)
+            except (CaptchaError, BudgetExceeded):
                 db.replace_snapshots(conn, run_date, kw_id, records)
                 db.mark_attempt(conn, run_date, kw_id, "partial")
                 raise

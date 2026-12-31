@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import config
 import db
 from fetcher import BaseFetcher, CaptchaError
+from guard import BudgetExceeded
 
 
 @dataclass
@@ -17,6 +18,9 @@ class CrawlSummary:
     items_saved: int = 0
     errors: list = field(default_factory=list)   # 每条 "关键词: 错误"
     captcha: bool = False                        # True = 触发滑块/连续失败熔断
+    budget_exhausted: bool = False               # True = 请求预算达顶优雅收工（非错误）
+    detail_cache_hits: int = 0                   # 详情缓存命中（零请求）
+    detail_cache_misses: int = 0                 # 详情实拉次数
     detail_fail_streak: int = 0                  # 详情连续失败计数（跨词，成功清零）
     search_fail_streak: int = 0                  # 搜索连续失败计数（跨词，成功清零）
     first_raw: str | None = None                 # 第一次成功响应原文（供 sample 落盘）
@@ -32,6 +36,10 @@ def crawl_all(conn, fetcher: BaseFetcher, keywords: dict[str, int], run_date: st
             s.captcha = True                   # （main 据此记 captcha 状态/退出码 2/落告警文件）
             s.errors.append(str(e))
             break
+        except BudgetExceeded as e:            # 预算达顶：优雅收工，未采词报告标注未采
+            s.budget_exhausted = True
+            s.errors.append(f"[预算收工] {e}")
+            break
         if n is None:
             s.keywords_failed += 1
         else:
@@ -42,9 +50,26 @@ def crawl_all(conn, fetcher: BaseFetcher, keywords: dict[str, int], run_date: st
 
 
 def _nap(fetcher: BaseFetcher) -> None:
-    """词/页/详情间限流延时（风控红线：日级低频）；离线 Mock 不空等。"""
-    if fetcher.rate_limited:
-        time.sleep(random.uniform(config.SLEEP_MIN, config.SLEEP_MAX))
+    """旧词/页/详情间延时。2027-01-01 起节流统一在传输层闸门
+    （guard.RequestGate 分档 start-to-start），此处保留空实现兼容调用点，
+    避免与闸门叠加双倍等待。"""
+    return None
+
+
+def get_want_cached(conn, fetcher: BaseFetcher, item_id: str, run_date: str,
+                    s: CrawlSummary) -> int | None:
+    """详情想要数：近 DETAIL_CACHE_DAYS 天缓存命中零请求，未命中实拉并回填。
+
+    CaptchaError/BudgetExceeded 自然上抛（熔断/预算收工由上层处理）。"""
+    cached = db.get_detail_cache(conn, item_id, run_date, config.DETAIL_CACHE_DAYS)
+    if cached is not None:
+        s.detail_cache_hits += 1
+        return cached
+    s.detail_cache_misses += 1
+    want = fetcher.get_want(item_id)
+    if want is not None:
+        db.put_detail_cache(conn, item_id, want, run_date)
+    return want
 
 
 def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
@@ -55,6 +80,26 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
     """
     seen, records = set(), []
     pending_fuse = None                             # 连续失败熔断信息（保住本词数据后再抛）
+    search_failed = False
+    try:
+        return _crawl_keyword_inner(conn, fetcher, word, kw_id, run_date, s,
+                                    seen, records)
+    except BudgetExceeded:
+        # 预算在词中途达顶：保住已采记录（未采样 want 置 None 防假值）再上抛收工
+        for rec in records:
+            if rec.want_count == 0:
+                rec.want_count = None
+        if records:
+            db.replace_snapshots(conn, run_date, kw_id, records)
+            db.mark_attempt(conn, run_date, kw_id, "partial")
+            s.keywords_ok += 1
+            s.items_saved += len(records)
+        raise
+
+
+def _crawl_keyword_inner(conn, fetcher, word, kw_id, run_date, s,
+                         seen, records) -> int | None:
+    pending_fuse = None
     search_failed = False
     for page in range(1, config.MAX_PAGES_PER_KEYWORD + 1):
         r = fetcher.search(word, page)
@@ -84,7 +129,7 @@ def _crawl_keyword(conn, fetcher: BaseFetcher, word: str, kw_id: int,
     # 绝不能留在均值里（混入会把 want_total 系统性压低约 N_sample/N_total 倍）。
     if pending_fuse is None:                        # 搜索已熔断就不再敲详情接口
         for i, rec in enumerate(records[:config.DETAIL_SAMPLE_SIZE]):
-            rec.want_count = fetcher.get_want(rec.item_id)   # CaptchaError 自然上抛触发熔断
+            rec.want_count = get_want_cached(conn, fetcher, rec.item_id, run_date, s)
             if rec.want_count is None:
                 s.detail_fail_streak += 1
                 if s.detail_fail_streak >= config.DETAIL_FAIL_STREAK_LIMIT:

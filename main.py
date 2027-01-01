@@ -97,10 +97,11 @@ def main() -> int:
                   f"（今日已用 {gate.used_day}，本轮可用 {gate.remaining}）；"
                   f"节流 搜索/联想{config.THROTTLE_INTERVALS['search']}s "
                   f"详情{config.THROTTLE_INTERVALS['detail']}s")
-            # 冷却到期探针恢复：只发 1 个搜索请求，成功才进正常采集
-            if keywords and not args.force and probe_required(conn):
+            # 探针恢复：只发 1 个搜索请求，成功才进正常采集。
+            # --force 只越过冷却等待，不越过探针与恢复阶梯（手动验证后探针亦然）。
+            if keywords and probe_required(conn):
                 probe_word = next(iter(keywords), "剪辑教程")
-                print(f"[探针] 冷却已到期，先发 1 个搜索探针（{probe_word}）验证账号状态…")
+                print(f"[探针] 先发 1 个搜索探针（{probe_word}）验证账号状态…")
                 try:
                     pr = fetcher.search(probe_word, 1)
                 except CaptchaError as e:

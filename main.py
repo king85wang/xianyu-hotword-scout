@@ -94,7 +94,7 @@ def main() -> int:
                 on_request=lambda kind: db.bump_request_count(conn, today))
             fetcher = HttpFetcher(config.COOKIE_PATH, gate=gate)
             print(f"[预算] 单轮顶 {gate.run_cap} / 单日顶 {gate.day_cap}"
-                  f"（今日已用 {gate.day_used}，本轮可用 {gate.remaining}）；"
+                  f"（今日已用 {gate.used_day}，本轮可用 {gate.remaining}）；"
                   f"节流 搜索/联想{config.THROTTLE_INTERVALS['search']}s "
                   f"详情{config.THROTTLE_INTERVALS['detail']}s")
             # 冷却到期探针恢复：只发 1 个搜索请求，成功才进正常采集

@@ -96,14 +96,15 @@ CAPTCHA_COOLDOWN_HOURS = 24  # 熔断冷却锁：captcha 后 N 小时内拒绝�
                              # 6h 已实测不够）；状态落盘 guard_state，重启不解除；
                              # main.py --force 可越过（打印警告）
 COOLDOWN_MAX_HOURS = 72      # 探针/恢复期再熔断冷却递增 24->48->72 封顶
-RECOVERY_DAILY_CAPS = (10, 25, 50)  # 探针成功后阶梯爬坡：首日/次日/第三日
+RECOVERY_DAILY_CAPS = (1100, 1100, 1100)  # 方案1测试临时放开（2027-01-02 Kun拍板）；原阶梯 (10, 25, 50)，测后恢复
                              # 单日请求上限（含探针本身），第四日起恢复正常单日顶
-REQUEST_BUDGET_PER_RUN = 150  # 单轮请求硬顶（搜索/详情/联想/token 与网络重试全算）
-REQUEST_BUDGET_PER_DAY = 300  # 单日请求硬顶（跨轮累计，落盘 request_daily）
+REQUEST_BUDGET_PER_RUN = 800  # 方案1测试临时放开；原 150，测后恢复。单轮请求硬顶（搜索/详情/联想/token 与网络重试全算）
+REQUEST_BUDGET_PER_DAY = 1100  # 方案1测试临时放开（今日已用252，保证本轮可用800）；原 300，测后恢复。单日请求硬顶（跨轮累计，落盘 request_daily）
 # 传输层统一节流：按类型分档宽抖动、start-to-start 计时（guard.RequestGate）。
-# 搜索/联想 25-40s、详情 12-20s；单轮 150 请求约 1-1.5 小时（见 README）。
-THROTTLE_INTERVALS = {"search": (25.0, 40.0), "suggest": (25.0, 40.0),
-                      "detail": (12.0, 20.0)}
+# 方案1测试（2027-01-02 Kun拍板）：搜索/联想/详情统一 60-75s 随机，摊12小时跑全池；
+# 原参数 搜索/联想 25-40s、详情 12-20s，是否保留新节流等 Kun 定，默认测后恢复原参数。
+THROTTLE_INTERVALS = {"search": (60.0, 75.0), "suggest": (60.0, 75.0),
+                      "detail": (60.0, 75.0)}
 DETAIL_CACHE_DAYS = 3        # 详情跨天缓存：近 N 天拉过的商品跳过详情请求用缓存 want
 DETAIL_FAIL_STREAK_LIMIT = 10  # 详情接口连续失败达此数 -> 提前熔断（软封禁信号，
                                # 不把剩余词的详情请求全烧完）；成功一次清零，跨词累计
@@ -194,7 +195,7 @@ FEEDBACK_MAX_AGE_DAYS = 60           # 只看发布距今 N 天内的自家品�
 # 203 词广扫 406 超顶 -> 分片轮采：每轮广扫约 45 词+深挖约 6 词，
 # 游标落盘轮换，多轮覆盖全池；见 funnel.plan_funnel）。
 FUNNEL_DEEP_N = 30
-FUNNEL_REQUEST_BUDGET = 600   # 漏斗自身预算顶（与单轮/单日顶取小后才是实际顶）
+FUNNEL_REQUEST_BUDGET = 800   # 方案1测试临时放开；原 600，测后恢复。漏斗自身预算顶（与单轮/单日顶取小后才是实际顶）
 # 最新发布排序供给增量（预留，默认关）：sortField/sortValue 的真实参数值未经实测
 # 确认（冷却期不联网验证），开启前须在浏览器 DevTools 抓一次「最新发布」排序的
 # 搜索请求核对参数，填入下面两项再置 True。切勿猜值默认开启。

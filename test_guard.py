@@ -48,13 +48,13 @@ def test_throttle_tiers():
                        sleep=fc.sleep, rng=FixedRng())
     gate.acquire("search")          # 首个不等待
     assert fc.sleeps == []
-    fc.t += 5                       # 请求耗时 5s，start-to-start 应补 32.5-5
+    fc.t += 5                       # 请求耗时 5s，start-to-start 应补 67.5-5（搜索档60-75中点）
     gate.acquire("search")
-    assert abs(fc.sleeps[-1] - 27.5) < 1e-9, fc.sleeps
+    assert abs(fc.sleeps[-1] - 62.5) < 1e-9, fc.sleeps
     gate.acquire("detail")          # 详情档中点 16s
     assert abs(fc.sleeps[-1] - 16.0) < 1e-9, fc.sleeps
-    gate.acquire("suggest")         # 联想同搜索档 32.5s
-    assert abs(fc.sleeps[-1] - 32.5) < 1e-9, fc.sleeps
+    gate.acquire("suggest")         # 联想同搜索档 67.5s
+    assert abs(fc.sleeps[-1] - 67.5) < 1e-9, fc.sleeps
     assert gate.by_kind == {"search": 2, "detail": 1, "suggest": 1}
     print("throttle tiers OK")
 
